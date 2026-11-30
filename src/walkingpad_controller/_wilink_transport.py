@@ -2,8 +2,9 @@
 
 Imported lazily by WiLinkController: ph4-walkingpad is optional.
 
-On the usual layout (service 0xFE00) it behaves like ph4's Controller, but
-writes to the FE02 of service 0xFE00 even if another service has one too. On
+On the usual layout (service 0xFE00) it behaves exactly like ph4's
+Controller; only if another service has FE01/FE02 as well does it bind and
+subscribe the ones of 0xFE00 itself. On
 the early A1 layout (see a1.py) it switches to telemetry-only: status
 indications are reassembled before parsing, and the status query is the only
 write that reaches GATT, as Write Without Response. Any other layout is
@@ -27,6 +28,17 @@ _LOGGER = logging.getLogger(__name__)
 
 # Upper bound for closing the link after a failed or cancelled connect.
 _CLEANUP_TIMEOUT_SECONDS = 10.0
+
+
+def _has_wilink_chars_outside(services, wilink) -> bool:
+    """Whether a service other than ``wilink`` has FE01 or FE02."""
+    uuids = {WILINK_STATUS_CHAR_UUID, WILINK_COMMAND_CHAR_UUID}
+    return any(
+        char.uuid.lower() in uuids
+        for service in services
+        if service is not wilink
+        for char in service.characteristics
+    )
 
 
 def _wilink_service(services):
@@ -80,19 +92,15 @@ class WiLinkTransport(Controller):
                         "No supported WiLink GATT layout (neither service 0xFE00 "
                         "nor the early A1 layout under 0xFEE7)"
                     )
+                if _has_wilink_chars_outside(services, wilink):
+                    await self._run_on_fe00(wilink)
+                    return
                 # Usual layout: ph4's own enumeration on this connection.
                 self._reuse_connection = True
                 try:
                     await super().run(address)
                 finally:
                     self._reuse_connection = False
-                # ph4 binds FE01/FE02 by UUID across all services; commands
-                # must go to the ones of 0xFE00.
-                for char in wilink.characteristics:
-                    if char.uuid.lower() == WILINK_STATUS_CHAR_UUID:
-                        self.char_fe01 = char
-                    elif char.uuid.lower() == WILINK_COMMAND_CHAR_UUID:
-                        self.char_fe02 = char
                 return
             _LOGGER.info(
                 "WiLink: early A1 layout (service 0xFEE7); telemetry only, "
@@ -104,6 +112,23 @@ class WiLinkTransport(Controller):
         except BaseException:
             await self._close_quietly()
             raise
+
+    async def _run_on_fe00(self, wilink) -> None:
+        """Bind FE01/FE02 of service 0xFE00 when another service has them too.
+
+        ph4 binds both by UUID across all services, so it could subscribe to
+        or write to the other service's characteristic.
+        """
+        status = command = None
+        for char in wilink.characteristics:
+            if char.uuid.lower() == WILINK_STATUS_CHAR_UUID:
+                status = char
+            elif char.uuid.lower() == WILINK_COMMAND_CHAR_UUID:
+                command = char
+        if status is None or command is None:
+            raise BleakError("Service 0xFE00 lacks FE01 or FE02")
+        self.char_fe01, self.char_fe02 = status, command
+        await self.client.start_notify(status, self.notif_handler)
 
     async def _close_quietly(self) -> None:
         """Close the link without masking the error that got us here.

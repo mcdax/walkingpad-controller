@@ -77,6 +77,7 @@ class FakeClient:
         self.is_connected = True
         self.writes: list[tuple[str, bytes, object]] = []
         self.notify: list[tuple[str, object]] = []
+        self.notify_objects: list[tuple[object, object]] = []
         self.disconnects = 0
         self.notify_error: BaseException | None = None
         self.disconnect_error: BaseException | None = None
@@ -89,6 +90,7 @@ class FakeClient:
         if self.notify_error is not None:
             raise self.notify_error
         self.notify.append((getattr(characteristic, "uuid", characteristic), callback))
+        self.notify_objects.append((characteristic, callback))
 
     async def read_gatt_descriptor(self, handle):
         return b""
@@ -510,9 +512,21 @@ def test_dual_layout_writes_to_the_fe00_characteristic(gatt, fe00_first):
     transport = WiLinkTransport()
     asyncio.run(transport.run(MAC))
     assert not transport.telemetry_only
+    # Subscribed to FE00's FE01 by object, not by the ambiguous UUID.
+    assert [c for c, _ in gatt.clients[0].notify_objects] == [fe00.characteristics[0]]
     asyncio.run(transport.start_belt())
     assert writes == [fe00.characteristics[1]]
-    assert transport.char_fe01 is fe00.characteristics[0]
+
+
+def test_fe02_only_outside_fe00_is_refused(gatt):
+    fe00 = service(WILINK_SERVICE_UUID, char(WILINK_STATUS_CHAR_UUID, "notify"))
+    other = service(A1_SERVICE_UUID, char(WILINK_COMMAND_CHAR_UUID, "write"))
+    gatt.services = [fe00, other]
+    transport = WiLinkTransport()
+    with pytest.raises(BleakError, match="lacks FE01 or FE02"):
+        asyncio.run(transport.run(MAC))
+    assert gatt.clients[0].disconnects == 1
+    assert gatt.clients[0].writes == []
 
 
 def test_second_cancel_during_cleanup_still_closes_the_link(gatt):
