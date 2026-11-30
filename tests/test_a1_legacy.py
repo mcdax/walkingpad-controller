@@ -581,3 +581,23 @@ def test_fe00_probe_reports_control_and_live_connection_has_the_final_word(gatt,
     controller._protocol = ProtocolType.WILINK
     asyncio.run(controller.connect())
     assert controller.supports_remote_control is True
+
+
+def test_prefix_collision_outside_fe00_does_not_capture_writes(gatt):
+    fe00 = fe00_services()[1]
+    vendor = service("0000abcd-0000-1000-8000-00805f9b34fb",
+                     char("0000fe02-1111-2222-3333-444455556666", "write"))
+    gatt.services = [fe00, vendor]
+    writes = []
+
+    async def hook(client):
+        async def record(characteristic, data, response=None):
+            writes.append(characteristic)
+
+        client.write_gatt_char = record
+
+    gatt.connect_hook = hook
+    transport = WiLinkTransport()
+    asyncio.run(transport.run(MAC))
+    asyncio.run(transport.start_belt())
+    assert writes == [fe00.characteristics[1]]

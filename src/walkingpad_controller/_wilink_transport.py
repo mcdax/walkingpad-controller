@@ -30,11 +30,14 @@ _LOGGER = logging.getLogger(__name__)
 _CLEANUP_TIMEOUT_SECONDS = 10.0
 
 
+# ph4 binds FE01/FE02 by these prefixes, not by the full UUID.
+_PH4_CHAR_PREFIXES = ("0000fe01", "0000fe02")
+
+
 def _has_wilink_chars_outside(services, wilink) -> bool:
-    """Whether a service other than ``wilink`` has FE01 or FE02."""
-    uuids = {WILINK_STATUS_CHAR_UUID, WILINK_COMMAND_CHAR_UUID}
+    """Whether a service other than ``wilink`` has a characteristic ph4 would bind."""
     return any(
-        char.uuid.lower() in uuids
+        char.uuid.lower().startswith(_PH4_CHAR_PREFIXES)
         for service in services
         if service is not wilink
         for char in service.characteristics
