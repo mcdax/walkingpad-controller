@@ -94,6 +94,7 @@ The main entry point. Auto-detects protocol and delegates to the appropriate bac
 | `min_speed` / `max_speed` | Speed range in km/h (read from device for FTMS) |
 | `speed_increment` | Speed step size in km/h |
 | `firmware_version` | Firmware version string (FTMS only; empty otherwise) |
+| `supports_remote_control` | `True` if the belt can be controlled, `False` for a telemetry-only device (early A1), `None` while unknown (WiLink before the first probe or connection) |
 | `connect()` | Connect and auto-detect protocol |
 | `disconnect()` | Disconnect from the device |
 | `start()` | Start or resume the belt (runs at minimum speed after a cold start) |
@@ -154,8 +155,12 @@ Other FTMS treadmills (e.g. the Sperax RM-01) are detected by service probing an
 - WalkingPad A1, A1 Pro
 - WalkingPad C1, C2
 - Other models supported by [ph4-walkingpad](https://github.com/niclasku/ph4-walkingpad)
+- Early A1 (WPA1F, 2019): **telemetry only**, see below
 
 ## Known Behavior
+
+### Early A1 (WPA1F): Telemetry Only
+An early A1 exposes the WiLink characteristics FE01/FE02 under service `0xFEE7` instead of `0xFE00`, rejects Write Requests and splits status frames across indications. The library recognizes it by this GATT layout, not by its name (it advertises `Walkingpad`, like other models): no `0xFE00`, and `0xFEE7` with FE01 (notify/indicate) and FE02 (Write Without Response). It then reassembles and checksums the status frames and writes nothing but the status query, as Write Without Response. Only that has been verified on hardware, so all control commands (`start()`, `stop()`, `pause()`, `set_speed()`, `switch_mode()`, …) return `False` without reaching GATT, and `supports_remote_control` is `False`. Thanks to [@toper777](https://github.com/toper777) for the investigation and the original implementation.
 
 ### FTMS Cold Start
 KingSmith FTMS devices require a `START_OR_RESUME` command before the belt will accept speed commands. The library handles this automatically: it sends START, waits for the belt to report speed > 0 via treadmill data notifications, and only then sends `SET_TARGET_SPEED`. This avoids the BLE disconnects that occur when speed commands are sent during motor startup.

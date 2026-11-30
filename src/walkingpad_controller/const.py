@@ -32,6 +32,12 @@ KINGSMITH_VENDOR_PREAMBLE_PAYLOAD = bytes.fromhex("01000d00060b0f0d")
 
 # Legacy WiLink Service (for older devices)
 WILINK_SERVICE_UUID = "0000fe00-0000-1000-8000-00805f9b34fb"
+WILINK_STATUS_CHAR_UUID = "0000fe01-0000-1000-8000-00805f9b34fb"  # notify/indicate
+WILINK_COMMAND_CHAR_UUID = "0000fe02-0000-1000-8000-00805f9b34fb"  # write
+
+# Early A1 (WPA1F, 2019): the WiLink characteristics under service 0xFEE7
+# instead of 0xFE00. Telemetry only, see a1.py.
+A1_SERVICE_UUID = "0000fee7-0000-1000-8000-00805f9b34fb"
 
 # Sperax / wi-linktech (WLT6200) vendor service — Sperax P3 Max walking pad.
 # Custom framed protocol (F5 .. FA, CRC-16/0xA327). Not FTMS, not WiLink.

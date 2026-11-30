@@ -1,8 +1,8 @@
 """walkingpad-controller — Python library for controlling WalkingPad treadmills over BLE.
 
-Supports FTMS (Fitness Machine Service), legacy WiLink, and the Sperax /
-wi-linktech (WLT6200) protocols. Protocol is auto-detected based on the BLE
-device name and services.
+Supports FTMS (Fitness Machine Service), legacy WiLink (including the
+telemetry-only early A1), and the Sperax / wi-linktech (WLT6200) protocols.
+Protocol is auto-detected based on the BLE device name and services.
 
 Quick start:
 
@@ -19,6 +19,7 @@ Quick start:
 """
 
 from .const import (
+    A1_SERVICE_UUID,
     FTMS_NAME_PREFIXES,
     FTMS_SERVICE_UUID,
     SPERAX_NAME_PREFIXES,
@@ -58,6 +59,7 @@ __all__ = [
     # Constants
     "FTMS_SERVICE_UUID",
     "WILINK_SERVICE_UUID",
+    "A1_SERVICE_UUID",
     "SPERAX_SERVICE_UUID",
     "FTMS_NAME_PREFIXES",
     "SPERAX_NAME_PREFIXES",
