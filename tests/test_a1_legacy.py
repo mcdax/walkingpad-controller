@@ -559,8 +559,13 @@ def test_second_cancel_during_cleanup_still_closes_the_link(gatt):
         release.set()
         with pytest.raises(asyncio.CancelledError) as excinfo:
             await task
-        # The subscribe error stays visible as the context.
-        assert isinstance(excinfo.value.__context__, BleakError)
+        # The subscribe error stays visible in the context chain (Python
+        # 3.10 wraps the task's CancelledError in one more).
+        chain, err = [], excinfo.value
+        while err is not None:
+            chain.append(err)
+            err = err.__context__
+        assert any(isinstance(e, BleakError) for e in chain)
 
     asyncio.run(scenario())
     assert gatt.clients[0].disconnects == 1
