@@ -159,9 +159,10 @@ class WalkingPadController:
 
         False for a telemetry-only device (the early A1, WPA1F). That is
         decided by the GATT layout, never by the name, so a WiLink device
-        reports None until the first probe or connection. FTMS and Sperax
-        are known from the name and are always True. Control commands on a
-        telemetry-only device return False without reaching GATT.
+        reports None until the first probe or connection; each successful
+        connection overrides what a probe found. FTMS and Sperax are always
+        True. Control commands on a telemetry-only device return False
+        without reaching GATT.
         """
         if self._remote_control is not None:
             return self._remote_control
@@ -280,6 +281,9 @@ class WalkingPadController:
                 )
                 self._remote_control = False
                 return ProtocolType.WILINK
+            if protocol != ProtocolType.UNKNOWN:
+                # The live connection has the final word (see connect()).
+                self._remote_control = True
             return protocol
         except (BleakError, TimeoutError) as err:
             _LOGGER.warning("Protocol detection failed: %s", err)
@@ -397,10 +401,13 @@ class WalkingPadController:
         """Connect using the legacy WiLink protocol (no retries)."""
         from .wilink import WiLinkController
 
-        self._wilink = WiLinkController()
-        self._wilink.register_status_callback(self._on_status_update)
-        self._wilink.register_disconnect_callback(self._on_disconnect)
-        await self._wilink.connect(self._ble_device)
+        wilink = WiLinkController()
+        wilink.register_status_callback(self._on_status_update)
+        wilink.register_disconnect_callback(self._on_disconnect)
+        await wilink.connect(self._ble_device)
+        # Only a connected backend: after a failed attempt, commands must
+        # find no backend instead of a half-set-up one.
+        self._wilink = wilink
 
     async def _connect_sperax(self) -> None:
         """Connect using the Sperax / WLT6200 protocol with retry logic."""

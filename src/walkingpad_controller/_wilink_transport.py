@@ -2,10 +2,12 @@
 
 Imported lazily by WiLinkController: ph4-walkingpad is optional.
 
-On the usual layout (service 0xFE00) it behaves exactly like ph4's
-Controller. On the early A1 layout (see a1.py) it switches to telemetry-only:
-status indications are reassembled before parsing, and the status query is
-the only write that reaches GATT, as Write Without Response.
+On the usual layout (service 0xFE00) it behaves like ph4's Controller, but
+writes to the FE02 of service 0xFE00 even if another service has one too. On
+the early A1 layout (see a1.py) it switches to telemetry-only: status
+indications are reassembled before parsing, and the status query is the only
+write that reaches GATT, as Write Without Response. Any other layout is
+refused, so an unexpected service table never gets control commands.
 """
 
 from __future__ import annotations
@@ -15,11 +17,24 @@ import contextlib
 import logging
 import time
 
+from bleak.exc import BleakError
 from ph4_walkingpad.pad import Controller
 
 from .a1 import A1_STATUS_REQUEST, A1FrameAssembler, find_a1_characteristics
+from .const import WILINK_COMMAND_CHAR_UUID, WILINK_SERVICE_UUID, WILINK_STATUS_CHAR_UUID
 
 _LOGGER = logging.getLogger(__name__)
+
+# Upper bound for closing the link after a failed or cancelled connect.
+_CLEANUP_TIMEOUT_SECONDS = 10.0
+
+
+def _wilink_service(services):
+    """Return the 0xFE00 service, or None."""
+    for service in services:
+        if service.uuid.lower() == WILINK_SERVICE_UUID:
+            return service
+    return None
 
 
 class TelemetryOnlyError(RuntimeError):
@@ -49,20 +64,35 @@ class WiLinkTransport(Controller):
         Any failure or cancellation, including during connect, closes the
         link before the original exception propagates. Otherwise an aborted
         attempt (e.g. a reconnect cancelled on unload) would leave the BLE
-        link open with nobody owning it.
+        link open with nobody owning it. As before, ph4 only logs a failed
+        subscription on the 0xFE00 layout and the connection stands.
         """
         self.telemetry_only = False
         self._assembler.clear()
         try:
             await self.connect(address)
-            chars = find_a1_characteristics(self.client.services)
+            services = list(self.client.services)
+            chars = find_a1_characteristics(services)
             if chars is None:
+                wilink = _wilink_service(services)
+                if wilink is None:
+                    raise BleakError(
+                        "No supported WiLink GATT layout (neither service 0xFE00 "
+                        "nor the early A1 layout under 0xFEE7)"
+                    )
                 # Usual layout: ph4's own enumeration on this connection.
                 self._reuse_connection = True
                 try:
                     await super().run(address)
                 finally:
                     self._reuse_connection = False
+                # ph4 binds FE01/FE02 by UUID across all services; commands
+                # must go to the ones of 0xFE00.
+                for char in wilink.characteristics:
+                    if char.uuid.lower() == WILINK_STATUS_CHAR_UUID:
+                        self.char_fe01 = char
+                    elif char.uuid.lower() == WILINK_COMMAND_CHAR_UUID:
+                        self.char_fe02 = char
                 return
             _LOGGER.info(
                 "WiLink: early A1 layout (service 0xFEE7); telemetry only, "
@@ -76,13 +106,34 @@ class WiLinkTransport(Controller):
             raise
 
     async def _close_quietly(self) -> None:
-        """Close the link without masking the error that got us here."""
+        """Close the link without masking the error that got us here.
+
+        The disconnect runs to completion (bounded) even if this task is
+        cancelled again meanwhile; that cancellation is re-raised afterwards.
+        """
         client = self.client
         if client is None:
             return
-        # Shielded: a second cancellation must not abort the disconnect.
-        with contextlib.suppress(Exception):
-            await asyncio.shield(client.disconnect())
+        disconnect = asyncio.ensure_future(client.disconnect())
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _CLEANUP_TIMEOUT_SECONDS
+        cancelled_again = False
+        while not disconnect.done():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                _LOGGER.warning("WiLink: closing the link timed out")
+                disconnect.cancel()
+                break
+            try:
+                # wait() never cancels the disconnect itself.
+                await asyncio.wait({disconnect}, timeout=remaining)
+            except asyncio.CancelledError:
+                cancelled_again = True
+        if disconnect.done() and not disconnect.cancelled():
+            with contextlib.suppress(Exception):
+                disconnect.result()
+        if cancelled_again:
+            raise asyncio.CancelledError
 
     def notif_handler(self, sender, data):
         """Parse a status frame; on the A1 reassemble it from fragments first."""

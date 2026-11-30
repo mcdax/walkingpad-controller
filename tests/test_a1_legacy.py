@@ -458,3 +458,112 @@ def test_full_stack_writes_only_the_status_query(gatt, monkeypatch):
     assert statuses[0].steps == 456
     assert statuses[0].distance == 450
     assert statuses[0].duration == 123
+
+
+# --- Review follow-ups ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("services", [
+    a1_services(command_props=("write",)),  # FEE7 with unexpected properties
+    [service(GENERIC_ACCESS)],
+])
+def test_unknown_live_layout_is_refused_and_closed(gatt, services):
+    gatt.services = services
+    transport = WiLinkTransport()
+    with pytest.raises(BleakError, match="No supported WiLink GATT layout"):
+        asyncio.run(transport.run(MAC))
+    assert gatt.clients[0].disconnects == 1
+    assert gatt.clients[0].writes == []
+
+
+def test_probe_a1_but_live_layout_incomplete_writes_nothing(gatt, monkeypatch):
+    controller = controller_for(gatt, monkeypatch, ble_name="Walkingpad")
+    gatt.connect_hook = None
+
+    async def scenario():
+        protocol = await controller._detect_protocol_from_probe()
+        controller._protocol = protocol
+        # The live connection sees FE02 without Write Without Response.
+        gatt.services = a1_services(command_props=("write",))
+        with pytest.raises(BleakError):
+            await controller.connect()
+        return [await controller.start(), await controller.set_speed(2.0)]
+
+    assert asyncio.run(scenario()) == [False, False]
+    assert all(client.writes == [] for client in gatt.clients)
+
+
+@pytest.mark.parametrize("fe00_first", [True, False])
+def test_dual_layout_writes_to_the_fe00_characteristic(gatt, fe00_first):
+    fe00 = fe00_services()[1]
+    fee7 = a1_services()[1]
+    gatt.services = [fe00, fee7] if fe00_first else [fee7, fe00]
+    writes = []
+
+    async def hook(client):
+        async def record(characteristic, data, response=None):
+            writes.append(characteristic)
+
+        client.write_gatt_char = record
+
+    gatt.connect_hook = hook
+    transport = WiLinkTransport()
+    asyncio.run(transport.run(MAC))
+    assert not transport.telemetry_only
+    asyncio.run(transport.start_belt())
+    assert writes == [fe00.characteristics[1]]
+    assert transport.char_fe01 is fe00.characteristics[0]
+
+
+def test_second_cancel_during_cleanup_still_closes_the_link(gatt):
+    subscribe_started = asyncio.Event()
+    disconnect_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hook(client):
+        async def fail(characteristic, callback):
+            subscribe_started.set()
+            raise BleakError("subscribe failed")
+
+        async def slow_disconnect():
+            disconnect_started.set()
+            await release.wait()
+            client.disconnects += 1
+
+        client.start_notify = fail
+        client.disconnect = slow_disconnect
+
+    gatt.connect_hook = hook
+
+    async def scenario():
+        transport = WiLinkTransport()
+        task = asyncio.create_task(transport.run(MAC))
+        await disconnect_started.wait()
+        task.cancel()  # arrives while the link is being closed
+        await asyncio.sleep(0)
+        assert not task.done()  # still closing, not abandoned
+        release.set()
+        with pytest.raises(asyncio.CancelledError) as excinfo:
+            await task
+        # The subscribe error stays visible as the context.
+        assert isinstance(excinfo.value.__context__, BleakError)
+
+    asyncio.run(scenario())
+    assert gatt.clients[0].disconnects == 1
+
+
+def test_fe00_probe_reports_control_and_live_connection_has_the_final_word(gatt, monkeypatch):
+    gatt.services = fe00_services()
+    controller = controller_for(gatt, monkeypatch, ble_name="Walkingpad")
+    assert asyncio.run(controller._detect_protocol_from_probe()) == ProtocolType.WILINK
+    assert controller.supports_remote_control is True
+
+    # Probe said A1, the live connection says FE00: the live layout wins.
+    gatt.services = a1_services()
+    controller = controller_for(gatt, monkeypatch, ble_name="Walkingpad")
+    asyncio.run(controller._detect_protocol_from_probe())
+    assert controller.supports_remote_control is False
+    gatt.services = fe00_services()
+    controller._protocol = ProtocolType.WILINK
+    asyncio.run(controller.connect())
+    assert controller.supports_remote_control is True
