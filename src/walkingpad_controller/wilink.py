@@ -26,15 +26,16 @@ class WiLinkController:
     """Controller for legacy WalkingPad devices using the WiLink protocol.
 
     Wraps ph4_walkingpad.pad.Controller to provide a consistent API.
-    Communicates over BLE service 0xFE00.
+    Communicates over BLE service 0xFE00, or over 0xFEE7 on the early A1
+    (WPA1F, 2019). The A1 layout is telemetry-only: only status queries
+    are sent, all control commands return False (see a1.py).
     """
 
     def __init__(self) -> None:
         try:
-            from ph4_walkingpad.pad import Controller
+            from ._wilink_transport import WiLinkTransport
 
-            self._controller = Controller()
-            self._controller.log_messages_info = False
+            self._controller = WiLinkTransport()
         except ImportError:
             raise ImportError(
                 "ph4-walkingpad is required for legacy WiLink devices. "
@@ -68,6 +69,22 @@ class WiLinkController:
     def status(self) -> TreadmillStatus:
         """Return the current treadmill status."""
         return self._status
+
+    @property
+    def supports_remote_control(self) -> bool:
+        """Whether control commands are supported (False on the early A1).
+
+        Reflects the GATT layout of the current or last connection; True
+        before the first one.
+        """
+        return not getattr(self._controller, "telemetry_only", False)
+
+    def _refuse_control(self, action: str) -> bool:
+        """Log and return True if ``action`` must not be sent."""
+        if self.supports_remote_control:
+            return False
+        _LOGGER.warning("WiLink: %s not sent; this device supports telemetry only", action)
+        return True
 
     @property
     def min_speed(self) -> float:
@@ -128,6 +145,7 @@ class WiLinkController:
             ble_device: The BLE device to connect to.
         """
         _LOGGER.info("WiLink: Connecting to %s", ble_device.address)
+        # run() closes the link itself if it fails or is cancelled.
         await self._controller.run(ble_device)
         self._connected = True
         _LOGGER.info("WiLink: Connected to %s", ble_device.address)
@@ -184,6 +202,8 @@ class WiLinkController:
         Returns:
             True if the command was sent successfully.
         """
+        if self._refuse_control("Start"):
+            return False
         try:
             await self._controller.start_belt()
             if target_speed is not None:
@@ -196,6 +216,8 @@ class WiLinkController:
 
     async def stop(self) -> bool:
         """Stop the treadmill belt."""
+        if self._refuse_control("Stop"):
+            return False
         try:
             await self._controller.stop_belt()
             return True
@@ -212,6 +234,8 @@ class WiLinkController:
         Returns:
             True if the command was sent successfully.
         """
+        if self._refuse_control("Set speed"):
+            return False
         try:
             speed_tenths = self._speed_tenths(speed_kmh)
             await self._controller.change_speed(speed_tenths)
@@ -229,6 +253,8 @@ class WiLinkController:
         Returns:
             True if the command was sent successfully.
         """
+        if self._refuse_control("Switch mode"):
+            return False
         try:
             await self._controller.switch_mode(mode)
             return True

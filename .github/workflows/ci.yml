@@ -27,7 +27,7 @@ jobs:
           cache: pip
 
       - name: Install
-        run: pip install -e . pytest pytest-asyncio
+        run: pip install -e ".[wilink]" pytest pytest-asyncio
 
       - name: Run tests
         run: python -m pytest -q

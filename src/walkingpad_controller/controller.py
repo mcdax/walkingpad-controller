@@ -39,6 +39,7 @@ from bleak.exc import BleakError
 from bleak_retry_connector import establish_connection
 
 from ._callbacks import fire_callbacks
+from .a1 import is_a1_layout
 from .const import (
     FTMS_NAME_PREFIXES,
     FTMS_SERVICE_UUID,
@@ -78,6 +79,8 @@ class WalkingPadController:
         self._ftms: FTMSController | None = None
         self._wilink = None  # WiLinkController (lazy import)
         self._sperax = None  # SperaxController (lazy import)
+        # Learned from the GATT layout; None until a probe or connection.
+        self._remote_control: bool | None = None
 
         # Status callbacks
         self._status_callbacks: list[Callable[[TreadmillStatus], None]] = []
@@ -149,6 +152,23 @@ class WalkingPadController:
         """Speed increment in km/h."""
         backend = self._backend
         return backend.speed_increment if backend is not None else 0.1
+
+    @property
+    def supports_remote_control(self) -> bool | None:
+        """Whether the belt can be controlled, or None if not known yet.
+
+        False for a telemetry-only device (the early A1, WPA1F). That is
+        decided by the GATT layout, never by the name, so a WiLink device
+        reports None until the first probe or connection; each successful
+        connection overrides what a probe found. FTMS and Sperax are always
+        True. Control commands on a telemetry-only device return False
+        without reaching GATT.
+        """
+        if self._remote_control is not None:
+            return self._remote_control
+        if self._protocol in (ProtocolType.FTMS, ProtocolType.SPERAX):
+            return True
+        return None
 
     @property
     def firmware_version(self) -> str:
@@ -254,7 +274,17 @@ class WalkingPadController:
                 self._name,
             )
             service_uuids = {s.uuid.lower() for s in client.services}
-            return self._detect_protocol_from_services(service_uuids)
+            protocol = self._detect_protocol_from_services(service_uuids)
+            if protocol == ProtocolType.UNKNOWN and is_a1_layout(client.services):
+                _LOGGER.info(
+                    "Detected early A1 WiLink layout (service 0xFEE7); telemetry only"
+                )
+                self._remote_control = False
+                return ProtocolType.WILINK
+            if protocol != ProtocolType.UNKNOWN:
+                # The live connection has the final word (see connect()).
+                self._remote_control = True
+            return protocol
         except (BleakError, TimeoutError) as err:
             _LOGGER.warning("Protocol detection failed: %s", err)
             return ProtocolType.UNKNOWN
@@ -303,6 +333,9 @@ class WalkingPadController:
                 )
 
             self._connected = True
+            self._remote_control = getattr(
+                self._backend, "supports_remote_control", True
+            )
             _LOGGER.info("Connected via %s protocol", self._protocol.value)
 
     async def _close_backend(self) -> None:
@@ -368,10 +401,13 @@ class WalkingPadController:
         """Connect using the legacy WiLink protocol (no retries)."""
         from .wilink import WiLinkController
 
-        self._wilink = WiLinkController()
-        self._wilink.register_status_callback(self._on_status_update)
-        self._wilink.register_disconnect_callback(self._on_disconnect)
-        await self._wilink.connect(self._ble_device)
+        wilink = WiLinkController()
+        wilink.register_status_callback(self._on_status_update)
+        wilink.register_disconnect_callback(self._on_disconnect)
+        await wilink.connect(self._ble_device)
+        # Only a connected backend: after a failed attempt, commands must
+        # find no backend instead of a half-set-up one.
+        self._wilink = wilink
 
     async def _connect_sperax(self) -> None:
         """Connect using the Sperax / WLT6200 protocol with retry logic."""
@@ -561,7 +597,12 @@ class WalkingPadController:
 
     @property
     def supports_sound(self) -> bool:
-        """Whether the buzzer can be switched (from the BLE name, also offline)."""
+        """Whether the buzzer can be switched (from the BLE name, also offline).
+
+        Never on a device known to be telemetry-only.
+        """
+        if self.supports_remote_control is False:
+            return False
         return supports_sound(self._ble_device.name or self._name)
 
     async def set_sound(self, on: bool) -> bool:
