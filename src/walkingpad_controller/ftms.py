@@ -41,6 +41,7 @@ from .const import (
     FITNESS_MACHINE_STATUS_UUID,
     FTMS_CONTROL_POINT_UUID,
     FTMS_FEATURE_UUID,
+    FTMS_SERVICE_UUID,
     FTMS_PAUSE_BEFORE_STOP_PREFIXES,
     FTMS_SOUND_PREFIXES,
     KINGSMITH_VENDOR_PREAMBLE_PAYLOAD,
@@ -59,6 +60,7 @@ from .const import (
     FTMSStopPauseParam,
     TreadmillDataFlags,
 )
+from .exceptions import ProtocolMismatchError
 from .models import DeviceCapabilities, SpeedRange, TreadmillStatus
 
 _LOGGER = logging.getLogger(__name__)
@@ -508,12 +510,18 @@ class FTMSController:
         _LOGGER.debug("FTMS: Requested a 30-50 ms connection interval from the proxy")
 
     async def _discover_services(self) -> None:
-        """Discover and log BLE services."""
+        """Discover and log BLE services.
+
+        Raises:
+            ProtocolMismatchError: If the device has no FTMS service.
+        """
         if not self._client:
             return
 
+        has_ftms = False
         for service in self._client.services:
             _LOGGER.debug("FTMS: [Service] %s", service.uuid)
+            has_ftms = has_ftms or service.uuid.lower() == FTMS_SERVICE_UUID
             for char in service.characteristics:
                 _LOGGER.debug(
                     "FTMS:   [Char] %s (Handle: %d) (%s)",
@@ -521,6 +529,11 @@ class FTMSController:
                     char.handle,
                     ",".join(char.properties),
                 )
+        if not has_ftms:
+            # No subscription could succeed; say why instead.
+            raise ProtocolMismatchError(
+                "FTMS: the device has no Fitness Machine service (0x1826)"
+            )
 
         # Check for supplement service
         try:

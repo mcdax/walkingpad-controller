@@ -1,0 +1,412 @@
+"""Known protocol across restarts, probe failures and protocol mismatches.
+
+No Bluetooth adapter is used: every ``establish_connection`` is replaced by a
+fake that hands out a client with a chosen GATT layout.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+from bleak.backends.device import BLEDevice
+from bleak.exc import BleakError
+
+from walkingpad_controller import (
+    ProtocolMismatchError,
+    ProtocolType,
+    UnknownProtocolError,
+    WalkingPadController,
+)
+from walkingpad_controller import controller as controller_mod
+from walkingpad_controller.const import FTMS_SERVICE_UUID, SPERAX_SERVICE_UUID
+
+from test_a1_legacy import (
+    GENERIC_ACCESS,
+    FakeClient,
+    a1_services,
+    fe00_services,
+    service,
+)
+
+pytest.importorskip("ph4_walkingpad.pad")
+
+MAC = "AA:BB:CC:DD:EE:FF"
+
+
+def ftms_services():
+    return [service(GENERIC_ACCESS), service(FTMS_SERVICE_UUID)]
+
+
+def sperax_services():
+    return [service(GENERIC_ACCESS), service(SPERAX_SERVICE_UUID)]
+
+
+@pytest.fixture
+def ble(monkeypatch):
+    """One fake device behind every connection path.
+
+    ``ble.services`` is its GATT layout; ``ble.reachable = False`` makes every
+    connection fail like a device no scanner has seen. ``ble.log`` records
+    which path connected: "probe", "wilink", "ftms" or "sperax".
+    """
+    state = SimpleNamespace(services=a1_services(), reachable=True, log=[], clients=[])
+
+    def fake(path):
+        async def establish_connection(client_cls, device, name, **kwargs):
+            state.log.append(path)
+            if not state.reachable:
+                raise BleakError(
+                    f"{name} - {device.address}: Failed to connect after 9 attempt(s): "
+                    "no scanner currently has it in its discovered devices"
+                )
+            client = FakeClient(state.services)
+            state.clients.append(client)
+            return client
+
+        return establish_connection
+
+    monkeypatch.setattr(controller_mod, "establish_connection", fake("probe"))
+    monkeypatch.setattr(
+        "walkingpad_controller._wilink_transport.establish_connection", fake("wilink")
+    )
+    monkeypatch.setattr("walkingpad_controller.ftms.establish_connection", fake("ftms"))
+    monkeypatch.setattr("walkingpad_controller.sperax.establish_connection", fake("sperax"))
+    monkeypatch.setattr(controller_mod, "RETRY_DELAY_SECONDS", 0)
+    return state
+
+
+@pytest.fixture
+def ftms_setup_ok(monkeypatch):
+    """FTMS setup after the service check succeeds without real GATT traffic."""
+    from walkingpad_controller import FTMSController
+
+    async def noop(self, *args, **kwargs):
+        return None
+
+    for method in (
+        "_relax_connection_interval",
+        "_read_capabilities",
+        "_subscribe_notifications",
+        "_ensure_telemetry",
+        "_request_control",
+    ):
+        monkeypatch.setattr(FTMSController, method, noop)
+
+
+def controller(name="Walkingpad", entry_name=None) -> WalkingPadController:
+    return WalkingPadController(BLEDevice(MAC, name, {}), name=entry_name)
+
+
+# --- Skipping the probe -------------------------------------------------------
+
+
+def test_without_a_known_protocol_wilink_needs_the_probe(ble):
+    c = controller()
+    asyncio.run(c.connect())
+    assert ble.log == ["probe", "wilink"]
+
+
+@pytest.mark.parametrize("known", [ProtocolType.WILINK, "wilink"])
+def test_known_protocol_skips_the_probe(ble, known):
+    c = controller()
+    c.set_known_protocol(known)
+    assert c.protocol is ProtocolType.WILINK  # before connecting already
+    asyncio.run(c.connect())
+    assert ble.log == ["wilink"]
+    assert c.protocol is ProtocolType.WILINK
+    # The live connection still decides the capability.
+    assert c.supports_remote_control is False
+
+
+def test_known_protocol_keeps_the_full_fe00_control(ble):
+    ble.services = fe00_services()
+    c = controller()
+    c.set_known_protocol(ProtocolType.WILINK)
+    asyncio.run(c.connect())
+    assert ble.log == ["wilink"]
+    assert c.supports_remote_control is True
+
+
+@pytest.mark.parametrize(
+    ("name", "protocol"),
+    [("KS-HD-Z1D", ProtocolType.FTMS), ("SPERAX_P3MAX", ProtocolType.SPERAX)],
+)
+def test_name_detection_wins_over_a_known_protocol(name, protocol):
+    c = controller(name)
+    c.set_known_protocol(ProtocolType.WILINK)
+    assert c.protocol is protocol
+
+
+def test_name_learned_later_wins_over_an_unconfirmed_known_protocol(ble, ftms_setup_ok):
+    ble.services = ftms_services()
+    c = controller(None, entry_name="Living room")
+    c.set_known_protocol(ProtocolType.WILINK)
+    c.set_name("KS-HD-Z1D")
+    asyncio.run(c.connect())
+    assert c.protocol is ProtocolType.FTMS
+    assert ble.log == ["ftms"]
+
+
+def test_confirmed_protocol_ignores_later_hints(ble):
+    c = controller()
+    c.set_known_protocol(ProtocolType.WILINK)
+    asyncio.run(c.connect())
+    c.set_known_protocol(ProtocolType.FTMS)
+    c.set_known_protocol(None)
+    assert c.protocol is ProtocolType.WILINK
+
+
+def test_none_withdraws_an_unconfirmed_known_protocol(ble):
+    c = controller()
+    c.set_known_protocol(ProtocolType.WILINK)
+    c.set_known_protocol(None)
+    assert c.protocol is ProtocolType.UNKNOWN
+    asyncio.run(c.connect())
+    assert ble.log == ["probe", "wilink"]
+
+
+def test_invalid_known_protocol_is_rejected():
+    with pytest.raises(ValueError):
+        controller().set_known_protocol("bogus")
+
+
+# --- Unreachable device -------------------------------------------------------
+
+
+def test_unreachable_with_known_protocol_keeps_it_and_does_not_probe(ble):
+    c = controller()
+    c.set_known_protocol(ProtocolType.WILINK)
+    ble.reachable = False
+    with pytest.raises(BleakError) as excinfo:
+        asyncio.run(c.connect())
+    assert not isinstance(excinfo.value, ProtocolMismatchError)
+    assert ble.log == ["wilink"]
+    assert c.protocol is ProtocolType.WILINK
+    ble.reachable = True
+    asyncio.run(c.connect())
+    assert ble.log == ["wilink", "wilink"]
+
+
+def test_unreachable_probe_raises_a_bleak_error_not_unknown_protocol(ble):
+    c = controller()
+    ble.reachable = False
+    with pytest.raises(BleakError, match="no scanner currently has it"):
+        asyncio.run(c.connect())
+    assert c.protocol is ProtocolType.UNKNOWN
+    assert ble.log == ["probe"]
+    # Nothing was learned: the next connect probes again.
+    ble.reachable = True
+    asyncio.run(c.connect())
+    assert ble.log == ["probe", "probe", "wilink"]
+    assert c.protocol is ProtocolType.WILINK
+
+
+def test_unreachable_probe_raises_instead_of_returning_unknown(ble):
+    c = controller()
+    ble.reachable = False
+    with pytest.raises(BleakError):
+        asyncio.run(c._detect_protocol_from_probe())
+
+
+def test_reachable_device_without_known_service_is_unknown_protocol(ble):
+    ble.services = [service(GENERIC_ACCESS)]
+    c = controller()
+    with pytest.raises(UnknownProtocolError, match="Unknown protocol") as excinfo:
+        asyncio.run(c.connect())
+    # Same type as before for callers catching RuntimeError; not a BLE error.
+    assert isinstance(excinfo.value, RuntimeError)
+    assert not isinstance(excinfo.value, BleakError)
+    assert ble.clients[0].disconnects == 1  # the probe link is closed
+
+
+# --- Stale known protocol -----------------------------------------------------
+
+
+def test_stale_wilink_falls_back_to_the_probe(ble, ftms_setup_ok):
+    # Stored WiLink, but the device only offers FTMS (e.g. misdetected before).
+    ble.services = ftms_services()
+    c = controller()
+    c.set_known_protocol(ProtocolType.WILINK)
+    asyncio.run(c.connect())
+    assert ble.log == ["wilink", "probe", "ftms"]
+    assert c.protocol is ProtocolType.FTMS
+    assert c.connected
+    assert ble.clients[0].disconnects == 1  # the refused WiLink link is closed
+
+
+def test_stale_ftms_falls_back_to_the_probe(ble):
+    c = controller()
+    c.set_known_protocol(ProtocolType.FTMS)
+    asyncio.run(c.connect())
+    assert ble.log == ["ftms", "probe", "wilink"]
+    assert c.protocol is ProtocolType.WILINK
+    assert c.supports_remote_control is False
+    assert ble.clients[0].disconnects == 1
+
+
+def test_stale_sperax_falls_back_to_the_probe(ble):
+    ble.services = fe00_services()
+    c = controller()
+    c.set_known_protocol(ProtocolType.SPERAX)
+    asyncio.run(c.connect())
+    assert ble.log == ["sperax", "probe", "wilink"]
+    assert c.protocol is ProtocolType.WILINK
+    assert ble.clients[0].disconnects == 1
+
+
+def test_stale_known_protocol_and_unreachable_probe(ble, ftms_setup_ok):
+    ble.services = ftms_services()
+    c = controller()
+    c.set_known_protocol(ProtocolType.WILINK)
+
+    async def scenario():
+        real = controller_mod.establish_connection
+
+        async def gone(*args, **kwargs):
+            ble.reachable = False
+            return await real(*args, **kwargs)
+
+        controller_mod.establish_connection = gone
+        try:
+            with pytest.raises(BleakError):
+                await c.connect()
+        finally:
+            controller_mod.establish_connection = real
+
+    asyncio.run(scenario())
+    # The stale hint is gone; the next connect probes.
+    assert c.protocol is ProtocolType.UNKNOWN
+    ble.reachable = True
+    asyncio.run(c.connect())
+    assert c.protocol is ProtocolType.FTMS
+
+
+def test_mismatch_of_a_name_detected_protocol_is_not_reprobed_or_retried(ble, monkeypatch):
+    monkeypatch.setattr(controller_mod, "MAX_CONNECT_RETRIES", 5)
+    ble.services = fe00_services()
+    c = controller("KS-HD-Z1D")
+    with pytest.raises(ProtocolMismatchError, match="no Fitness Machine service"):
+        asyncio.run(c.connect())
+    assert ble.log == ["ftms"]
+
+
+@pytest.fixture
+def stale_probe(ble, monkeypatch):
+    """The next probe sees ``stale_probe.services`` (e.g. a stale GATT cache).
+
+    Later connections, including later probes, see ``ble.services``.
+    """
+    state = SimpleNamespace(services=None)
+    real = controller_mod.establish_connection
+
+    async def establish_connection(client_cls, device, name, **kwargs):
+        if state.services is None:
+            return await real(client_cls, device, name, **kwargs)
+        services, state.services = state.services, None
+        ble.log.append("probe")
+        client = FakeClient(services)
+        ble.clients.append(client)
+        return client
+
+    monkeypatch.setattr(controller_mod, "establish_connection", establish_connection)
+    return state
+
+
+def test_mismatch_of_a_probed_protocol_is_not_reprobed(ble, stale_probe):
+    stale_probe.services = ftms_services()  # the device is WiLink (A1)
+    c = controller()
+    with pytest.raises(ProtocolMismatchError):
+        asyncio.run(c.connect())
+    # One probe per call: no second probe, no retry.
+    assert ble.log == ["probe", "ftms"]
+
+
+def test_mismatch_of_a_probed_protocol_is_forgotten(ble, stale_probe):
+    # Probe says FTMS, the live connection disagrees: the probe result must
+    # not stick, or every later connect skips detection and fails again.
+    stale_probe.services = ftms_services()
+    c = controller()
+    with pytest.raises(ProtocolMismatchError):
+        asyncio.run(c.connect())
+    assert c.protocol is ProtocolType.UNKNOWN
+    asyncio.run(c.connect())
+    assert ble.log == ["probe", "ftms", "probe", "wilink"]
+    assert c.protocol is ProtocolType.WILINK
+    assert c.connected
+
+
+def test_mismatch_after_reprobing_a_stale_hint_is_forgotten(ble, stale_probe):
+    # Stored FTMS is stale, the re-probe is stale too: nothing usable is
+    # left, and the next call probes again instead of reusing the re-probe.
+    c = controller()
+    c.set_known_protocol(ProtocolType.FTMS)
+    stale_probe.services = sperax_services()
+    with pytest.raises(ProtocolMismatchError):
+        asyncio.run(c.connect())
+    assert ble.log == ["ftms", "probe", "sperax"]
+    assert c.protocol is ProtocolType.UNKNOWN
+    asyncio.run(c.connect())
+    assert ble.log[3:] == ["probe", "wilink"]
+    assert c.protocol is ProtocolType.WILINK
+
+
+def test_mismatch_of_a_confirmed_protocol_is_detected_again(ble, ftms_setup_ok):
+    # Connected as WiLink before; now the device offers FTMS only (e.g. a
+    # firmware update): detect it again instead of failing on every connect.
+    c = controller()
+    asyncio.run(c.connect())
+    asyncio.run(c.disconnect())
+    ble.services = ftms_services()
+    ble.log.clear()
+    asyncio.run(c.connect())
+    assert ble.log == ["wilink", "probe", "ftms"]
+    assert c.protocol is ProtocolType.FTMS
+
+
+def test_probe_result_survives_an_unreachable_backend(ble, stale_probe):
+    # Not reachable is no evidence against the probe: keep it, no new probe.
+    c = controller()
+    stale_probe.services = a1_services()
+
+    async def scenario():
+        ble.reachable = False
+        with pytest.raises(BleakError) as excinfo:
+            await c.connect()
+        assert not isinstance(excinfo.value, ProtocolMismatchError)
+
+    asyncio.run(scenario())
+    assert c.protocol is ProtocolType.WILINK
+    ble.reachable = True
+    asyncio.run(c.connect())
+    assert ble.log == ["probe", "wilink", "wilink"]
+
+
+# --- WiLink transport connects through bleak-retry-connector -----------------
+
+
+def test_wilink_connects_a_ble_device_through_bleak_retry_connector(ble, monkeypatch):
+    import ph4_walkingpad.pad as ph4
+
+    from walkingpad_controller.wilink import WiLinkController
+
+    async def bare_connect(self, address=None):
+        raise AssertionError("ph4's bare BleakClient.connect(timeout=10) used")
+
+    monkeypatch.setattr(ph4.Controller, "connect", bare_connect)
+    device = BLEDevice(MAC, "Walkingpad", {})
+    wilink = WiLinkController()
+    asyncio.run(wilink.connect(device))
+    assert ble.log == ["wilink"]
+    assert wilink.connected
+
+
+def test_wilink_connect_failure_leaves_no_client(ble):
+    from walkingpad_controller._wilink_transport import WiLinkTransport
+
+    ble.reachable = False
+    transport = WiLinkTransport()
+    with pytest.raises(BleakError):
+        asyncio.run(transport.run(BLEDevice(MAC, "Walkingpad", {})))
+    assert transport.client is None
