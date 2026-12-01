@@ -18,11 +18,15 @@ import contextlib
 import logging
 import time
 
+from bleak import BleakClient
+from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
+from bleak_retry_connector import establish_connection
 from ph4_walkingpad.pad import Controller
 
 from .a1 import A1_STATUS_REQUEST, A1FrameAssembler, find_a1_characteristics
 from .const import WILINK_COMMAND_CHAR_UUID, WILINK_SERVICE_UUID, WILINK_STATUS_CHAR_UUID
+from .exceptions import ProtocolMismatchError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -68,10 +72,24 @@ class WiLinkTransport(Controller):
         self._reuse_connection = False
 
     async def connect(self, address=None):
-        """Connect, unless run() already did and only hands over to ph4."""
+        """Connect, unless run() already did and only hands over to ph4.
+
+        A BLEDevice is connected through bleak-retry-connector like the
+        other backends. ph4's own connect is a single bare
+        ``BleakClient.connect(timeout=10)``: no retries or backoff, no
+        connection-slot handling, and Home Assistant logs a warning for it.
+        Plain addresses still go to ph4.
+        """
         if self._reuse_connection:
             return True
-        return await super().connect(address)
+        address = address or self.address
+        if not isinstance(address, BLEDevice):
+            return await super().connect(address)
+        self.client = None
+        self.client = await establish_connection(
+            BleakClient, address, address.name or address.address
+        )
+        return True
 
     async def run(self, address=None):
         """Connect, choose the transport from the GATT layout and subscribe.
@@ -91,7 +109,7 @@ class WiLinkTransport(Controller):
             if chars is None:
                 wilink = _wilink_service(services)
                 if wilink is None:
-                    raise BleakError(
+                    raise ProtocolMismatchError(
                         "No supported WiLink GATT layout (neither service 0xFE00 "
                         "nor the early A1 layout under 0xFEE7)"
                     )

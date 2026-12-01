@@ -32,6 +32,7 @@ from .const import (
     ProtocolType,
 )
 from .controller import WalkingPadController
+from .exceptions import ProtocolMismatchError, UnknownProtocolError
 from .ftms import FTMSController
 from .models import DeviceCapabilities, SpeedRange, TreadmillStatus
 from .sperax import SperaxController
@@ -56,6 +57,9 @@ __all__ = [
     "ProtocolType",
     "FTMSOpcode",
     "FTMSResultCode",
+    # Exceptions
+    "ProtocolMismatchError",
+    "UnknownProtocolError",
     # Constants
     "FTMS_SERVICE_UUID",
     "WILINK_SERVICE_UUID",

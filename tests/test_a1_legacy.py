@@ -193,7 +193,18 @@ def gatt(monkeypatch):
             await state.connect_hook(client)
         return True
 
+    async def fake_establish(client_cls, device, name, **kwargs):
+        # The BLEDevice path (bleak-retry-connector) hands out the same fake.
+        transport = SimpleNamespace(client=None)
+        await fake_connect(transport)
+        state.establish_calls.append((client_cls, device, name))
+        return transport.client
+
+    state.establish_calls = []
     monkeypatch.setattr(ph4.Controller, "connect", fake_connect)
+    monkeypatch.setattr(
+        "walkingpad_controller._wilink_transport.establish_connection", fake_establish
+    )
     return state
 
 
