@@ -292,18 +292,95 @@ def test_mismatch_of_a_name_detected_protocol_is_not_reprobed_or_retried(ble, mo
     assert ble.log == ["ftms"]
 
 
-def test_mismatch_of_a_probed_protocol_is_not_reprobed(ble):
+@pytest.fixture
+def stale_probe(ble, monkeypatch):
+    """The next probe sees ``stale_probe.services`` (e.g. a stale GATT cache).
+
+    Later connections, including later probes, see ``ble.services``.
+    """
+    state = SimpleNamespace(services=None)
+    real = controller_mod.establish_connection
+
+    async def establish_connection(client_cls, device, name, **kwargs):
+        if state.services is None:
+            return await real(client_cls, device, name, **kwargs)
+        services, state.services = state.services, None
+        ble.log.append("probe")
+        client = FakeClient(services)
+        ble.clients.append(client)
+        return client
+
+    monkeypatch.setattr(controller_mod, "establish_connection", establish_connection)
+    return state
+
+
+def test_mismatch_of_a_probed_protocol_is_not_reprobed(ble, stale_probe):
+    stale_probe.services = ftms_services()  # the device is WiLink (A1)
     c = controller()
+    with pytest.raises(ProtocolMismatchError):
+        asyncio.run(c.connect())
+    # One probe per call: no second probe, no retry.
+    assert ble.log == ["probe", "ftms"]
+
+
+def test_mismatch_of_a_probed_protocol_is_forgotten(ble, stale_probe):
+    # Probe says FTMS, the live connection disagrees: the probe result must
+    # not stick, or every later connect skips detection and fails again.
+    stale_probe.services = ftms_services()
+    c = controller()
+    with pytest.raises(ProtocolMismatchError):
+        asyncio.run(c.connect())
+    assert c.protocol is ProtocolType.UNKNOWN
+    asyncio.run(c.connect())
+    assert ble.log == ["probe", "ftms", "probe", "wilink"]
+    assert c.protocol is ProtocolType.WILINK
+    assert c.connected
+
+
+def test_mismatch_after_reprobing_a_stale_hint_is_forgotten(ble, stale_probe):
+    # Stored FTMS is stale, the re-probe is stale too: nothing usable is
+    # left, and the next call probes again instead of reusing the re-probe.
+    c = controller()
+    c.set_known_protocol(ProtocolType.FTMS)
+    stale_probe.services = sperax_services()
+    with pytest.raises(ProtocolMismatchError):
+        asyncio.run(c.connect())
+    assert ble.log == ["ftms", "probe", "sperax"]
+    assert c.protocol is ProtocolType.UNKNOWN
+    asyncio.run(c.connect())
+    assert ble.log[3:] == ["probe", "wilink"]
+    assert c.protocol is ProtocolType.WILINK
+
+
+def test_mismatch_of_a_confirmed_protocol_is_detected_again(ble, ftms_setup_ok):
+    # Connected as WiLink before; now the device offers FTMS only (e.g. a
+    # firmware update): detect it again instead of failing on every connect.
+    c = controller()
+    asyncio.run(c.connect())
+    asyncio.run(c.disconnect())
+    ble.services = ftms_services()
+    ble.log.clear()
+    asyncio.run(c.connect())
+    assert ble.log == ["wilink", "probe", "ftms"]
+    assert c.protocol is ProtocolType.FTMS
+
+
+def test_probe_result_survives_an_unreachable_backend(ble, stale_probe):
+    # Not reachable is no evidence against the probe: keep it, no new probe.
+    c = controller()
+    stale_probe.services = a1_services()
 
     async def scenario():
-        protocol = await c._detect_protocol_from_probe()
-        c._protocol = protocol
-        ble.services = [service(GENERIC_ACCESS)]
-        with pytest.raises(ProtocolMismatchError):
+        ble.reachable = False
+        with pytest.raises(BleakError) as excinfo:
             await c.connect()
+        assert not isinstance(excinfo.value, ProtocolMismatchError)
 
     asyncio.run(scenario())
-    assert ble.log == ["probe", "wilink"]
+    assert c.protocol is ProtocolType.WILINK
+    ble.reachable = True
+    asyncio.run(c.connect())
+    assert ble.log == ["probe", "wilink", "wilink"]
 
 
 # --- WiLink transport connects through bleak-retry-connector -----------------

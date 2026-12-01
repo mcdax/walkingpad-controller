@@ -57,6 +57,12 @@ from .models import TreadmillStatus
 
 _LOGGER = logging.getLogger(__name__)
 
+# Where the protocol in use comes from (WalkingPadController._protocol_source).
+_FROM_NAME = "name"  # BLE / configured name prefix
+_FROM_HINT = "hint"  # set_known_protocol(), not yet confirmed
+_FROM_PROBE = "probe"  # probe connection, not yet confirmed
+_FROM_CONNECTION = "connection"  # a backend connected with it
+
 
 class WalkingPadController:
     """Unified WalkingPad treadmill controller.
@@ -73,9 +79,10 @@ class WalkingPadController:
         self._ble_device = ble_device
         self._name = name or ble_device.name or ble_device.address
         self._protocol: ProtocolType = ProtocolType.UNKNOWN
-        # True while _protocol comes from set_known_protocol() and no
-        # connection has confirmed it yet.
-        self._protocol_unconfirmed = False
+        # Where _protocol comes from (one of the _FROM_* values; None while
+        # it is UNKNOWN). Decides what connect() does when the live GATT
+        # layout doesn't fit it.
+        self._protocol_source: str | None = None
         self._connected = False
         self._lock = asyncio.Lock()
 
@@ -93,7 +100,7 @@ class WalkingPadController:
         # Eagerly detect protocol from BLE name
         name_protocol = self._detect_protocol_from_name()
         if name_protocol is not None:
-            self._protocol = name_protocol
+            self._set_protocol(name_protocol, _FROM_NAME)
 
     # --- Properties ---
 
@@ -322,8 +329,8 @@ class WalkingPadController:
         the detected protocol (see ``protocol`` for the result). A failure
         to reach the device keeps the hint.
 
-        Ignored once the protocol is known from the name or a connection.
-        None or UNKNOWN withdraws an unconfirmed hint.
+        Ignored once the protocol is known from the name, a probe or a
+        connection. None or UNKNOWN withdraws an unconfirmed hint.
 
         Args:
             protocol: A ``ProtocolType`` or its value (e.g. ``"wilink"``).
@@ -332,17 +339,41 @@ class WalkingPadController:
             ValueError: If ``protocol`` is no ``ProtocolType`` value.
         """
         known = ProtocolType.UNKNOWN if protocol is None else ProtocolType(protocol)
-        if self._protocol != ProtocolType.UNKNOWN and not self._protocol_unconfirmed:
+        if (
+            self._protocol != ProtocolType.UNKNOWN
+            and self._protocol_source != _FROM_HINT
+        ):
             return
-        self._protocol = known
-        self._protocol_unconfirmed = known != ProtocolType.UNKNOWN
+        self._set_protocol(known, _FROM_HINT)
+
+    def _set_protocol(self, protocol: ProtocolType, source: str) -> None:
+        """Use ``protocol``, learned from ``source`` (a _FROM_* value)."""
+        self._protocol = protocol
+        self._protocol_source = None if protocol == ProtocolType.UNKNOWN else source
+
+    async def _probe_protocol(self) -> None:
+        """Detect the protocol with a probe connection and use it.
+
+        The protocol is UNKNOWN while probing, so a probe that cannot reach
+        the device leaves nothing stale behind.
+        """
+        self._set_protocol(ProtocolType.UNKNOWN, _FROM_PROBE)
+        self._set_protocol(await self._detect_protocol_from_probe(), _FROM_PROBE)
 
     async def connect(self) -> None:
         """Connect to the device, auto-detecting protocol if needed.
 
+        If the live GATT layout doesn't fit the protocol in use, a protocol
+        detected by name is kept (the error propagates); any other (stored
+        via ``set_known_protocol``, probed, or confirmed by an earlier
+        connection) is detected again with one probe per call. A protocol
+        that still doesn't fit is forgotten, so the next call probes again.
+
         Raises:
             BleakError: If the BLE connection fails after all retries,
                 including a protocol probe that could not reach the device.
+            ProtocolMismatchError: If the device was reachable but its GATT
+                layout doesn't fit the detected protocol (a ``BleakError``).
             UnknownProtocolError: If the device was reachable but offers
                 none of the supported protocols (a ``RuntimeError``).
         """
@@ -356,33 +387,45 @@ class WalkingPadController:
             _LOGGER.info("Connecting to %s (%s)", self._name, self._ble_device.address)
 
             # Detect protocol on first connection
-            if self._protocol == ProtocolType.UNKNOWN or self._protocol_unconfirmed:
+            probed = False
+            if (
+                self._protocol == ProtocolType.UNKNOWN
+                or self._protocol_source == _FROM_HINT
+            ):
                 name_protocol = self._detect_protocol_from_name()
                 if name_protocol is not None:
-                    self._protocol = name_protocol
-                    self._protocol_unconfirmed = False
+                    self._set_protocol(name_protocol, _FROM_NAME)
                 elif self._protocol == ProtocolType.UNKNOWN:
-                    self._protocol = await self._detect_protocol_from_probe()
+                    await self._probe_protocol()
+                    probed = True
 
             try:
                 await self._connect_backend()
             except ProtocolMismatchError as err:
-                if not self._protocol_unconfirmed:
+                if self._protocol_source == _FROM_NAME:
                     raise
-                # Reachable, but the stored protocol is stale (e.g. detected
-                # by an older version): detect it again.
+                if probed:
+                    # Probe and live connection disagree (e.g. a stale GATT
+                    # cache on one of them): forget the probe result, so the
+                    # next call probes again instead of failing forever.
+                    self._set_protocol(ProtocolType.UNKNOWN, _FROM_PROBE)
+                    raise
+                # Reachable, but the protocol learned earlier is stale (e.g.
+                # stored by an older version): detect it again.
                 _LOGGER.warning(
                     "Known protocol %s does not match %s (%s); detecting it again",
                     self._protocol.value,
                     self._ble_device.address,
                     err,
                 )
-                self._protocol = ProtocolType.UNKNOWN
-                self._protocol_unconfirmed = False
-                self._protocol = await self._detect_protocol_from_probe()
-                await self._connect_backend()
+                await self._probe_protocol()
+                try:
+                    await self._connect_backend()
+                except ProtocolMismatchError:
+                    self._set_protocol(ProtocolType.UNKNOWN, _FROM_PROBE)
+                    raise
 
-            self._protocol_unconfirmed = False
+            self._set_protocol(self._protocol, _FROM_CONNECTION)
             self._connected = True
             self._remote_control = getattr(
                 self._backend, "supports_remote_control", True

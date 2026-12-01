@@ -493,16 +493,24 @@ def test_probe_a1_but_live_layout_incomplete_writes_nothing(gatt, monkeypatch):
     controller = controller_for(gatt, monkeypatch, ble_name="Walkingpad")
     gatt.connect_hook = None
 
-    async def scenario():
-        protocol = await controller._detect_protocol_from_probe()
-        controller._protocol = protocol
+    async def probe_then_change(client_cls, device, name, **kwargs):
+        client = FakeClient(gatt.services)
         # The live connection sees FE02 without Write Without Response.
         gatt.services = a1_services(command_props=("write",))
+        return client
+
+    monkeypatch.setattr(
+        "walkingpad_controller.controller.establish_connection", probe_then_change
+    )
+
+    async def scenario():
         with pytest.raises(BleakError):
             await controller.connect()
         return [await controller.start(), await controller.set_speed(2.0)]
 
     assert asyncio.run(scenario()) == [False, False]
+    # The probe result is not kept: the next connect probes again.
+    assert controller.protocol is ProtocolType.UNKNOWN
     assert all(client.writes == [] for client in gatt.clients)
 
 
