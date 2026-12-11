@@ -8,6 +8,7 @@ that only the status query is ever written.
 from __future__ import annotations
 
 import asyncio
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -477,6 +478,24 @@ def test_probe_alone_marks_the_a1_as_telemetry_only(gatt, monkeypatch):
     controller = controller_for(gatt, monkeypatch, ble_name="Walkingpad")
     assert asyncio.run(controller._detect_protocol_from_probe()) == ProtocolType.WILINK
     assert controller.supports_remote_control is False
+
+
+def test_a1_probe_logs_no_warning(gatt, monkeypatch, caplog):
+    controller = controller_for(gatt, monkeypatch, ble_name="Walkingpad")
+    with caplog.at_level(logging.DEBUG, logger="walkingpad_controller"):
+        assert asyncio.run(controller._detect_protocol_from_probe()) == ProtocolType.WILINK
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warnings == []
+
+
+def test_unknown_probe_warns_once_with_the_services(gatt, monkeypatch, caplog):
+    gatt.services = [service(GENERIC_ACCESS), service(A1_SERVICE_UUID)]
+    controller = controller_for(gatt, monkeypatch, ble_name="Walkingpad")
+    with caplog.at_level(logging.DEBUG, logger="walkingpad_controller"):
+        assert asyncio.run(controller._detect_protocol_from_probe()) == ProtocolType.UNKNOWN
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert GENERIC_ACCESS in warnings[0] and A1_SERVICE_UUID in warnings[0]
 
 
 def test_capability_survives_disconnect(gatt, monkeypatch):

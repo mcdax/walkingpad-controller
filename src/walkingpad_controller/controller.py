@@ -271,7 +271,8 @@ class WalkingPadController:
             _LOGGER.info("Detected Sperax protocol (service 0xFFF0)")
             return ProtocolType.SPERAX
         else:
-            _LOGGER.warning("No known protocol detected")
+            # Not final: the probe still checks for the early A1 layout.
+            _LOGGER.debug("No known protocol service found")
             return ProtocolType.UNKNOWN
 
     async def _detect_protocol_from_probe(self) -> ProtocolType:
@@ -300,7 +301,12 @@ class WalkingPadController:
                 )
                 self._remote_control = False
                 return ProtocolType.WILINK
-            if protocol != ProtocolType.UNKNOWN:
+            if protocol == ProtocolType.UNKNOWN:
+                _LOGGER.warning(
+                    "No known protocol detected; services found: %s",
+                    ", ".join(sorted(service_uuids)) or "none",
+                )
+            else:
                 # The live connection has the final word (see connect()).
                 self._remote_control = True
             return protocol
