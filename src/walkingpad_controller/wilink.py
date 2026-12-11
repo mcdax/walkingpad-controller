@@ -145,6 +145,9 @@ class WiLinkController:
             ble_device: The BLE device to connect to.
         """
         _LOGGER.info("WiLink: Connecting to %s", ble_device.address)
+        # A reused instance may still hold the flag of a link that dropped
+        # without a callback; until this attempt succeeds nothing is up.
+        self._connected = False
         # The disconnect callback lets the upper layers learn about a
         # unilateral BLE drop (range loss, firmware reboot, phone app
         # stealing the link) and trigger a reconnect. Bleak only takes it
@@ -161,7 +164,11 @@ class WiLinkController:
 
         Only a link that connect() reported as up can drop: a failed or
         cancelled attempt raises instead, and disconnect() is intended.
+        A late callback of an earlier client must not tear down the current
+        connection, like in the FTMS and Sperax backends.
         """
+        if client is not None and client is not getattr(self._controller, "client", None):
+            return
         if not self._connected:
             return
         _LOGGER.warning("WiLink: BLE link dropped")

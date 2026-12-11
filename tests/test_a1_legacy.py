@@ -766,3 +766,59 @@ def test_failed_fe00_subscribe_on_a_live_link_keeps_the_connection(gatt):
     assert gatt.clients[0].disconnects == 0
     assert drops == []
 
+
+def test_late_callback_of_an_old_client_spares_the_new_link(gatt):
+    """WiLinkController reused directly (it is exported), not via WalkingPadController."""
+    gatt.services = fe00_services()
+    drops = []
+
+    async def scenario():
+        wilink = WiLinkController()
+        wilink.register_disconnect_callback(lambda: drops.append(True))
+        device = BLEDevice(MAC, "Walkingpad", {})
+        await wilink.connect(device)
+        first = gatt.clients[-1]
+        first.is_connected = False  # silent drop, its callback comes late
+        assert not wilink.connected
+        await wilink.connect(device)
+        second = gatt.clients[-1]
+        assert second is not first and wilink.connected
+        first.disconnected_callback(first)
+        assert wilink.connected
+        assert drops == []
+        second.drop()
+        assert not wilink.connected
+        assert drops == [True]
+
+    asyncio.run(scenario())
+
+
+def test_reconnect_starts_disconnected_until_the_attempt_succeeds(gatt):
+    gatt.services = fe00_services()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def scenario():
+        wilink = WiLinkController()
+        device = BLEDevice(MAC, "Walkingpad", {})
+        await wilink.connect(device)
+        first = gatt.clients[-1]
+        first.is_connected = False  # silent drop: the flag is still set
+
+        async def hook(client):
+            started.set()
+            await release.wait()
+
+        gatt.connect_hook = hook
+        task = asyncio.create_task(wilink.connect(device))
+        await started.wait()
+        assert not wilink._connected
+        # The old client's callback during the new attempt reports nothing.
+        drops = []
+        wilink.register_disconnect_callback(lambda: drops.append(True))
+        first.disconnected_callback(first)
+        release.set()
+        await task
+        assert wilink.connected and drops == []
+
+    asyncio.run(scenario())
