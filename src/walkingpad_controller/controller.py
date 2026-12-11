@@ -51,10 +51,17 @@ from .const import (
     OperatingMode,
     ProtocolType,
 )
+from .exceptions import ProtocolMismatchError, UnknownProtocolError
 from .ftms import FTMSController, supports_sound
 from .models import TreadmillStatus
 
 _LOGGER = logging.getLogger(__name__)
+
+# Where the protocol in use comes from (WalkingPadController._protocol_source).
+_FROM_NAME = "name"  # BLE / configured name prefix
+_FROM_HINT = "hint"  # set_known_protocol(), not yet confirmed
+_FROM_PROBE = "probe"  # probe connection, not yet confirmed
+_FROM_CONNECTION = "connection"  # a backend connected with it
 
 
 class WalkingPadController:
@@ -72,6 +79,10 @@ class WalkingPadController:
         self._ble_device = ble_device
         self._name = name or ble_device.name or ble_device.address
         self._protocol: ProtocolType = ProtocolType.UNKNOWN
+        # Where _protocol comes from (one of the _FROM_* values; None while
+        # it is UNKNOWN). Decides what connect() does when the live GATT
+        # layout doesn't fit it.
+        self._protocol_source: str | None = None
         self._connected = False
         self._lock = asyncio.Lock()
 
@@ -89,7 +100,7 @@ class WalkingPadController:
         # Eagerly detect protocol from BLE name
         name_protocol = self._detect_protocol_from_name()
         if name_protocol is not None:
-            self._protocol = name_protocol
+            self._set_protocol(name_protocol, _FROM_NAME)
 
     # --- Properties ---
 
@@ -260,11 +271,20 @@ class WalkingPadController:
             _LOGGER.info("Detected Sperax protocol (service 0xFFF0)")
             return ProtocolType.SPERAX
         else:
-            _LOGGER.warning("No known protocol detected")
+            # Not final: the probe still checks for the early A1 layout.
+            _LOGGER.debug("No known protocol service found")
             return ProtocolType.UNKNOWN
 
     async def _detect_protocol_from_probe(self) -> ProtocolType:
-        """Detect protocol by probing BLE services."""
+        """Detect protocol by probing BLE services.
+
+        Returns UNKNOWN only if the device was reachable and offers none of
+        the known services.
+
+        Raises:
+            BleakError: If the device could not be reached (as for any
+                other connection attempt); nothing was learned then.
+        """
         _LOGGER.info("Probing protocol for %s", self._ble_device.address)
         client: BleakClient | None = None
         try:
@@ -281,13 +301,20 @@ class WalkingPadController:
                 )
                 self._remote_control = False
                 return ProtocolType.WILINK
-            if protocol != ProtocolType.UNKNOWN:
+            if protocol == ProtocolType.UNKNOWN:
+                _LOGGER.warning(
+                    "No known protocol detected; services found: %s",
+                    ", ".join(sorted(service_uuids)) or "none",
+                )
+            else:
                 # The live connection has the final word (see connect()).
                 self._remote_control = True
             return protocol
         except (BleakError, TimeoutError) as err:
-            _LOGGER.warning("Protocol detection failed: %s", err)
-            return ProtocolType.UNKNOWN
+            # Not reachable is not "unknown protocol": let the caller see
+            # the connection error (and log it) like any other.
+            _LOGGER.debug("Protocol probe failed: %s", err)
+            raise
         finally:
             if client is not None and client.is_connected:
                 try:
@@ -297,12 +324,64 @@ class WalkingPadController:
 
     # --- Connection ---
 
+    def set_known_protocol(self, protocol: ProtocolType | str | None) -> None:
+        """Use a protocol detected on an earlier connection.
+
+        For callers that persist ``protocol`` (e.g. across restarts): the
+        next ``connect()`` then skips the extra probe connection that a
+        device without a telling name (WiLink) otherwise needs. Name-based
+        detection still wins, and the live connection still checks the GATT
+        layout: if it doesn't fit, ``connect()`` probes and continues with
+        the detected protocol (see ``protocol`` for the result). A failure
+        to reach the device keeps the hint.
+
+        Ignored once the protocol is known from the name, a probe or a
+        connection. None or UNKNOWN withdraws an unconfirmed hint.
+
+        Args:
+            protocol: A ``ProtocolType`` or its value (e.g. ``"wilink"``).
+
+        Raises:
+            ValueError: If ``protocol`` is no ``ProtocolType`` value.
+        """
+        known = ProtocolType.UNKNOWN if protocol is None else ProtocolType(protocol)
+        if (
+            self._protocol != ProtocolType.UNKNOWN
+            and self._protocol_source != _FROM_HINT
+        ):
+            return
+        self._set_protocol(known, _FROM_HINT)
+
+    def _set_protocol(self, protocol: ProtocolType, source: str) -> None:
+        """Use ``protocol``, learned from ``source`` (a _FROM_* value)."""
+        self._protocol = protocol
+        self._protocol_source = None if protocol == ProtocolType.UNKNOWN else source
+
+    async def _probe_protocol(self) -> None:
+        """Detect the protocol with a probe connection and use it.
+
+        The protocol is UNKNOWN while probing, so a probe that cannot reach
+        the device leaves nothing stale behind.
+        """
+        self._set_protocol(ProtocolType.UNKNOWN, _FROM_PROBE)
+        self._set_protocol(await self._detect_protocol_from_probe(), _FROM_PROBE)
+
     async def connect(self) -> None:
         """Connect to the device, auto-detecting protocol if needed.
 
+        If the live GATT layout doesn't fit the protocol in use, a protocol
+        detected by name is kept (the error propagates); any other (stored
+        via ``set_known_protocol``, probed, or confirmed by an earlier
+        connection) is detected again with one probe per call. A protocol
+        that still doesn't fit is forgotten, so the next call probes again.
+
         Raises:
-            BleakError: If the BLE connection fails after all retries.
-            RuntimeError: If the protocol cannot be determined.
+            BleakError: If the BLE connection fails after all retries,
+                including a protocol probe that could not reach the device.
+            ProtocolMismatchError: If the device was reachable but its GATT
+                layout doesn't fit the detected protocol (a ``BleakError``).
+            UnknownProtocolError: If the device was reachable but offers
+                none of the supported protocols (a ``RuntimeError``).
         """
         async with self._lock:
             if self.connected:
@@ -314,29 +393,64 @@ class WalkingPadController:
             _LOGGER.info("Connecting to %s (%s)", self._name, self._ble_device.address)
 
             # Detect protocol on first connection
-            if self._protocol == ProtocolType.UNKNOWN:
+            probed = False
+            if (
+                self._protocol == ProtocolType.UNKNOWN
+                or self._protocol_source == _FROM_HINT
+            ):
                 name_protocol = self._detect_protocol_from_name()
                 if name_protocol is not None:
-                    self._protocol = name_protocol
-                else:
-                    self._protocol = await self._detect_protocol_from_probe()
+                    self._set_protocol(name_protocol, _FROM_NAME)
+                elif self._protocol == ProtocolType.UNKNOWN:
+                    await self._probe_protocol()
+                    probed = True
 
-            if self._protocol == ProtocolType.FTMS:
-                await self._connect_ftms()
-            elif self._protocol == ProtocolType.WILINK:
-                await self._connect_wilink()
-            elif self._protocol == ProtocolType.SPERAX:
-                await self._connect_sperax()
-            else:
-                raise RuntimeError(
-                    f"Unknown protocol for device {self._ble_device.address}"
+            try:
+                await self._connect_backend()
+            except ProtocolMismatchError as err:
+                if self._protocol_source == _FROM_NAME:
+                    raise
+                if probed:
+                    # Probe and live connection disagree (e.g. a stale GATT
+                    # cache on one of them): forget the probe result, so the
+                    # next call probes again instead of failing forever.
+                    self._set_protocol(ProtocolType.UNKNOWN, _FROM_PROBE)
+                    raise
+                # Reachable, but the protocol learned earlier is stale (e.g.
+                # stored by an older version): detect it again.
+                _LOGGER.warning(
+                    "Known protocol %s does not match %s (%s); detecting it again",
+                    self._protocol.value,
+                    self._ble_device.address,
+                    err,
                 )
+                await self._probe_protocol()
+                try:
+                    await self._connect_backend()
+                except ProtocolMismatchError:
+                    self._set_protocol(ProtocolType.UNKNOWN, _FROM_PROBE)
+                    raise
 
+            self._set_protocol(self._protocol, _FROM_CONNECTION)
             self._connected = True
             self._remote_control = getattr(
                 self._backend, "supports_remote_control", True
             )
             _LOGGER.info("Connected via %s protocol", self._protocol.value)
+
+    async def _connect_backend(self) -> None:
+        """Connect the backend of the current protocol."""
+        if self._protocol == ProtocolType.FTMS:
+            await self._connect_ftms()
+        elif self._protocol == ProtocolType.WILINK:
+            await self._connect_wilink()
+        elif self._protocol == ProtocolType.SPERAX:
+            await self._connect_sperax()
+        else:
+            raise UnknownProtocolError(
+                f"Unknown protocol for device {self._ble_device.address}: it offers "
+                "no FTMS, WiLink (incl. early A1) or Sperax service"
+            )
 
     async def _close_backend(self) -> None:
         """Disconnect and forget the current backend, if any."""
@@ -368,6 +482,9 @@ class WalkingPadController:
             backend.register_status_callback(self._on_status_update)
             try:
                 await connect(backend)
+            except ProtocolMismatchError:
+                # The service table won't change on a retry.
+                raise
             except (BleakError, TimeoutError) as err:
                 last_error = err
                 _LOGGER.warning(

@@ -145,35 +145,40 @@ class WiLinkController:
             ble_device: The BLE device to connect to.
         """
         _LOGGER.info("WiLink: Connecting to %s", ble_device.address)
-        # run() closes the link itself if it fails or is cancelled.
-        await self._controller.run(ble_device)
+        # A reused instance may still hold the flag of a link that dropped
+        # without a callback; until this attempt succeeds nothing is up.
+        self._connected = False
+        # The disconnect callback lets the upper layers learn about a
+        # unilateral BLE drop (range loss, firmware reboot, phone app
+        # stealing the link) and trigger a reconnect. Bleak only takes it
+        # when the client is created. run() closes the link itself if it
+        # fails or is cancelled.
+        await self._controller.run(
+            ble_device, disconnected_callback=self._on_ble_disconnect
+        )
         self._connected = True
         _LOGGER.info("WiLink: Connected to %s", ble_device.address)
-        # Attach a disconnect callback to ph4's internal BleakClient so the
-        # upper layers learn about a unilateral BLE drop (range loss,
-        # firmware reboot, phone app stealing the link) and can trigger a
-        # reconnect. Without this, `_disconnect_callbacks` are never fired
-        # and `_connected` stays True forever after a real drop.
-        client = getattr(self._controller, "client", None)
-        if client is not None:
-            try:
-                client.set_disconnected_callback(self._on_ble_disconnect)
-            except (AttributeError, NotImplementedError):
-                # This client has no (working) set_disconnected_callback;
-                # fall through and rely on `connected` polling.
-                _LOGGER.debug(
-                    "WiLink: Bleak set_disconnected_callback unavailable; "
-                    "disconnect events will only surface via connected polls"
-                )
 
     def _on_ble_disconnect(self, client) -> None:
-        """Handle BLE disconnect from the underlying ph4 BleakClient."""
+        """Handle BLE disconnect from the underlying ph4 BleakClient.
+
+        Only a link that connect() reported as up can drop: a failed or
+        cancelled attempt raises instead, and disconnect() is intended.
+        A late callback of an earlier client must not tear down the current
+        connection, like in the FTMS and Sperax backends.
+        """
+        if client is not None and client is not getattr(self._controller, "client", None):
+            return
+        if not self._connected:
+            return
         _LOGGER.warning("WiLink: BLE link dropped")
         self._connected = False
         fire_callbacks(self._disconnect_callbacks, _LOGGER, "Error in disconnect callback")
 
     async def disconnect(self) -> None:
         """Disconnect from the device."""
+        # Before the link closes, so Bleak's callback reports no drop.
+        self._connected = False
         try:
             await self._controller.disconnect()
         except Exception:

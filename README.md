@@ -95,7 +95,7 @@ The main entry point. Auto-detects protocol and delegates to the appropriate bac
 | `speed_increment` | Speed step size in km/h |
 | `firmware_version` | Firmware version string (FTMS only; empty otherwise) |
 | `supports_remote_control` | `True` if the belt can be controlled, `False` for a telemetry-only device (early A1), `None` while unknown (WiLink before the first probe or connection) |
-| `connect()` | Connect and auto-detect protocol |
+| `connect()` | Connect and auto-detect protocol. Raises a `BleakError` if the device can't be reached (also while probing the protocol) and `UnknownProtocolError` (a `RuntimeError`) if it is reachable but offers no supported service |
 | `disconnect()` | Disconnect from the device |
 | `start()` | Start or resume the belt (runs at minimum speed after a cold start) |
 | `stop()` | End the session (counters reset) |
@@ -108,6 +108,7 @@ The main entry point. Auto-detects protocol and delegates to the appropriate bac
 | `register_disconnect_callback(cb)` | Register a disconnect callback |
 | `update_ble_device(device)` | Update BLE device reference for the next connect (e.g. after rediscovery) |
 | `set_name(name)` | Name used for protocol detection when the `BLEDevice` has none (e.g. learned later) |
+| `set_known_protocol(protocol)` | Protocol stored from an earlier connection (`ProtocolType` or its value). Skips the probe connection a WiLink device otherwise needs; see Protocol Detection |
 | `update_state()` | Poll / refresh current status from the device |
 
 ### TreadmillStatus
@@ -157,6 +158,8 @@ Other FTMS treadmills (e.g. the Sperax RM-01) are detected by service probing an
 - Other models supported by [ph4-walkingpad](https://github.com/niclasku/ph4-walkingpad)
 - Early A1 (WPA1F, 2019): **telemetry only**, see below
 
+The connection itself is made through bleak-retry-connector, as for FTMS and Sperax; ph4-walkingpad only handles the protocol on top.
+
 ## Known Behavior
 
 ### Early A1 (WPA1F): Telemetry Only
@@ -186,6 +189,9 @@ If the link drops, telemetry stops arriving, or the belt is still moving at the 
 The R3 also rejects both PAUSE and STOP during the 3-2-1 countdown after a START, and the belt then starts anyway. The firmware can't be halted during the countdown. If STOP is rejected at 0 km/h, `stop()` watches for the belt to start for a few seconds and pauses it as soon as it moves (on the R3 that takes about a second at 1 km/h). It then ends the session as above. If the belt stays at rest, there was no session to end and `stop()` returns `False`.
 
 Multi-step commands (`start`, `stop`, `set_speed`, …) are serialised within a controller, and so are Control Point acknowledgements. `pause()` only waits for an in-flight Control Point write, and `stop()` cancels a pending start before queueing (see Halts Take Priority).
+
+### Protocol Detection
+The name decides FTMS (`KS-HD-*`, `KS-AP-*`, …) and Sperax (`SPERAX_P3MAX`). Any other device is probed first: one extra connection reads its services, then the real connection follows. Callers that persist `protocol` after a successful connection can hand it back with `set_known_protocol()` (Home Assistant stores it in the config entry) to skip that probe. The name still takes precedence, and the live connection still checks the GATT layout: if it doesn't fit the stored protocol (or one confirmed by an earlier connection), the backend raises `ProtocolMismatchError` (a `BleakError`) and `connect()` probes and continues with the detected protocol. One probe per call: if the probed protocol doesn't fit either, `connect()` raises `ProtocolMismatchError` and forgets it, so the next call probes again. Only a name-detected protocol is kept on a mismatch. A device that can't be reached keeps the stored protocol, unless it was reachable just before with a mismatching layout: if the probe after that mismatch can't reach it, `protocol` is `UNKNOWN` and the next `connect()` probes again. The caller's stored value is untouched by this (Home Assistant keeps the one in its config entry until a connection confirms another protocol).
 
 ### BLE Connection Drops
 KingSmith FTMS devices may occasionally drop the connection, typically around a cold start. The library does not reconnect or replay commands on its own: call `connect()` again (Home Assistant's integration does this) and re-send the speed if needed. After a reconnect the cached speed is reset to 0 until fresh telemetry arrives.

@@ -45,10 +45,12 @@ from bleak_retry_connector import establish_connection
 from ._callbacks import fire_callbacks
 from .const import (
     SPERAX_NOTIFY_UUID,
+    SPERAX_SERVICE_UUID,
     SPERAX_WRITE_UUID,
     BeltState,
     OperatingMode,
 )
+from .exceptions import ProtocolMismatchError
 from .models import DeviceCapabilities, SpeedRange, TreadmillStatus
 
 _LOGGER = logging.getLogger(__name__)
@@ -301,6 +303,13 @@ class SperaxController:
         _LOGGER.info("Sperax: Connected to %s", ble_device.address)
 
         try:
+            if not any(
+                service.uuid.lower() == SPERAX_SERVICE_UUID
+                for service in self._client.services
+            ):
+                raise ProtocolMismatchError(
+                    "Sperax: the device has no Sperax service (0xFFF0)"
+                )
             # Subscribe to status notifications (0xFFF1) then say hello (0x01).
             await self._client.start_notify(SPERAX_NOTIFY_UUID, self._on_notify)
             await self._write(bytes([0x00, _CMD_HELLO]))

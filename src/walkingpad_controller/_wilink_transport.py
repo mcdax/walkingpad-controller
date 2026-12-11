@@ -18,11 +18,15 @@ import contextlib
 import logging
 import time
 
+from bleak import BleakClient
+from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
+from bleak_retry_connector import establish_connection
 from ph4_walkingpad.pad import Controller
 
 from .a1 import A1_STATUS_REQUEST, A1FrameAssembler, find_a1_characteristics
 from .const import WILINK_COMMAND_CHAR_UUID, WILINK_SERVICE_UUID, WILINK_STATUS_CHAR_UUID
+from .exceptions import ProtocolMismatchError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -67,54 +71,85 @@ class WiLinkTransport(Controller):
         self._assembler = A1FrameAssembler()
         self._reuse_connection = False
 
-    async def connect(self, address=None):
-        """Connect, unless run() already did and only hands over to ph4."""
+    async def connect(self, address=None, disconnected_callback=None):
+        """Connect, unless run() already did and only hands over to ph4.
+
+        A BLEDevice is connected through bleak-retry-connector like the
+        other backends. ph4's own connect is a single bare
+        ``BleakClient.connect(timeout=10)``: no retries or backoff, no
+        connection-slot handling, and Home Assistant logs a warning for it.
+        ``disconnected_callback`` is handed to the BleakClient there; Bleak
+        has no way to set it later. Plain addresses still go to ph4, which
+        takes no callback.
+        """
         if self._reuse_connection:
             return True
-        return await super().connect(address)
+        address = address or self.address
+        if not isinstance(address, BLEDevice):
+            return await super().connect(address)
+        self.client = None
+        self.client = await establish_connection(
+            BleakClient,
+            address,
+            address.name or address.address,
+            disconnected_callback=disconnected_callback,
+        )
+        return True
 
-    async def run(self, address=None):
+    async def run(self, address=None, disconnected_callback=None):
         """Connect, choose the transport from the GATT layout and subscribe.
+
+        ``disconnected_callback`` goes to connect(); Bleak calls it with the
+        client once the link is gone, also after a failed attempt here.
 
         Any failure or cancellation, including during connect, closes the
         link before the original exception propagates. Otherwise an aborted
         attempt (e.g. a reconnect cancelled on unload) would leave the BLE
         link open with nobody owning it. As before, ph4 only logs a failed
-        subscription on the 0xFE00 layout and the connection stands.
+        subscription on the 0xFE00 layout and the connection stands, unless
+        the link is gone by then: that raises BleakError like any other
+        failed attempt instead of reporting a dead connection as up.
         """
         self.telemetry_only = False
         self._assembler.clear()
         try:
-            await self.connect(address)
-            services = list(self.client.services)
-            chars = find_a1_characteristics(services)
-            if chars is None:
-                wilink = _wilink_service(services)
-                if wilink is None:
-                    raise BleakError(
-                        "No supported WiLink GATT layout (neither service 0xFE00 "
-                        "nor the early A1 layout under 0xFEE7)"
-                    )
-                if _has_wilink_chars_outside(services, wilink):
-                    await self._run_on_fe00(wilink)
-                    return
-                # Usual layout: ph4's own enumeration on this connection.
-                self._reuse_connection = True
-                try:
-                    await super().run(address)
-                finally:
-                    self._reuse_connection = False
-                return
-            _LOGGER.info(
-                "WiLink: early A1 layout (service 0xFEE7); telemetry only, "
-                "control commands are disabled"
-            )
-            self.telemetry_only = True
-            self.char_fe01, self.char_fe02 = chars
-            await self.client.start_notify(self.char_fe01, self.notif_handler)
+            await self._connect_and_subscribe(address, disconnected_callback)
+            if self.client is None or not self.client.is_connected:
+                raise BleakError("WiLink: link dropped right after connecting")
         except BaseException:
             await self._close_quietly()
             raise
+
+    async def _connect_and_subscribe(self, address, disconnected_callback) -> None:
+        """The body of run(): connect, pick the layout, subscribe."""
+        await self.connect(address, disconnected_callback)
+        services = list(self.client.services)
+        chars = find_a1_characteristics(services)
+        if chars is None:
+            wilink = _wilink_service(services)
+            if wilink is None:
+                raise ProtocolMismatchError(
+                    "No supported WiLink GATT layout (neither service 0xFE00 "
+                    "nor the early A1 layout under 0xFEE7)"
+                )
+            if _has_wilink_chars_outside(services, wilink):
+                await self._run_on_fe00(wilink)
+                return
+            # Usual layout: ph4's own enumeration on this connection. It
+            # swallows a failed subscription, so run() checks the link after.
+            self._reuse_connection = True
+            try:
+                await super().run(address)
+            finally:
+                self._reuse_connection = False
+            return
+        _LOGGER.info(
+            "WiLink: early A1 layout (service 0xFEE7); telemetry only, "
+            "control commands are disabled"
+        )
+        self.telemetry_only = True
+        self.char_fe01, self.char_fe02 = chars
+        await self.client.start_notify(self.char_fe01, self.notif_handler)
 
     async def _run_on_fe00(self, wilink) -> None:
         """Bind FE01/FE02 of service 0xFE00 when another service has them too.
