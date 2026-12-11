@@ -710,3 +710,59 @@ def test_prefix_collision_outside_fe00_does_not_capture_writes(gatt):
     asyncio.run(transport.run(MAC))
     asyncio.run(transport.start_belt())
     assert writes == [fe00.characteristics[1]]
+
+
+# --- Review round 2: drop while subscribing, stale callbacks -------------------
+
+
+def drop_while_subscribing(gatt):
+    """The link drops while ph4 subscribes on FE00; ph4 only logs the error."""
+    async def hook(client):
+        async def start_notify(characteristic, callback):
+            client.drop()
+            raise BleakError("Not connected")
+
+        client.start_notify = start_notify
+
+    gatt.connect_hook = hook
+
+
+def test_drop_while_subscribing_on_fe00_fails_the_connect(gatt):
+    gatt.services = fe00_services()
+    drop_while_subscribing(gatt)
+    drops = []
+    wilink = WiLinkController()
+    wilink.register_disconnect_callback(lambda: drops.append(True))
+    with pytest.raises(BleakError, match="link dropped right after connecting"):
+        asyncio.run(wilink.connect(BLEDevice(MAC, "Walkingpad", {})))
+    assert not wilink.connected
+    assert not wilink._connected
+    assert gatt.clients[0].disconnects == 1  # the link is closed all the same
+    assert drops == []  # a failed attempt is no dropped link
+
+
+def test_drop_while_subscribing_fails_the_full_stack_connect(gatt, monkeypatch):
+    gatt.services = fe00_services()
+    controller = controller_for(gatt, monkeypatch, ble_name="Walkingpad")
+    controller.set_known_protocol("wilink")
+    drop_while_subscribing(gatt)
+    drops = []
+    controller.register_disconnect_callback(lambda: drops.append(True))
+    with pytest.raises(BleakError, match="link dropped right after connecting"):
+        asyncio.run(controller.connect())
+    assert not controller.connected
+    assert controller._wilink is None
+    assert drops == []
+
+
+def test_failed_fe00_subscribe_on_a_live_link_keeps_the_connection(gatt):
+    async def hook(client):
+        client.notify_error = BleakError("subscribe failed")
+
+    gatt.services = fe00_services()
+    gatt.connect_hook = hook
+    wilink, drops = connected_wilink()
+    assert wilink.connected
+    assert gatt.clients[0].disconnects == 0
+    assert drops == []
+
