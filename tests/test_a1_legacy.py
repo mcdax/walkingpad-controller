@@ -81,6 +81,8 @@ class FakeClient:
         self.disconnects = 0
         self.notify_error: BaseException | None = None
         self.disconnect_error: BaseException | None = None
+        # Bleak only takes it in the constructor (no setter since 0.x).
+        self.disconnected_callback = None
 
     async def write_gatt_char(self, characteristic, data, response=None):
         uuid = getattr(characteristic, "uuid", characteristic)
@@ -97,13 +99,20 @@ class FakeClient:
 
     async def disconnect(self):
         self.disconnects += 1
+        was_connected = self.is_connected
         self.is_connected = False
+        if was_connected and self.disconnected_callback is not None:
+            # Like Bleak, also for a disconnect we asked for.
+            self.disconnected_callback(self)
         if self.disconnect_error is not None:
             raise self.disconnect_error
         return True
 
-    def set_disconnected_callback(self, callback):
-        self.disconnected_callback = callback
+    def drop(self) -> None:
+        """The device closes the link (range loss, firmware reboot)."""
+        self.is_connected = False
+        if self.disconnected_callback is not None:
+            self.disconnected_callback(self)
 
     def indicate(self, data: bytes) -> None:
         for _, callback in self.notify:
@@ -197,6 +206,7 @@ def gatt(monkeypatch):
         # The BLEDevice path (bleak-retry-connector) hands out the same fake.
         transport = SimpleNamespace(client=None)
         await fake_connect(transport)
+        transport.client.disconnected_callback = kwargs.get("disconnected_callback")
         state.establish_calls.append((client_cls, device, name))
         return transport.client
 
@@ -350,8 +360,9 @@ def test_wilink_controller_keeps_no_connection_after_cancel(gatt):
 
     gatt.connect_hook = hook
 
-    async def scenario():
+    async def scenario(drops):
         wilink = WiLinkController()
+        wilink.register_disconnect_callback(lambda: drops.append(True))
         task = asyncio.create_task(wilink.connect(BLEDevice(MAC, "WPA1F", {})))
         await started.wait()
         task.cancel()
@@ -359,9 +370,64 @@ def test_wilink_controller_keeps_no_connection_after_cancel(gatt):
             await task
         return wilink
 
-    wilink = asyncio.run(scenario())
+    drops = []
+    wilink = asyncio.run(scenario(drops))
     assert not wilink.connected
     assert gatt.clients[0].disconnects == 1
+    assert drops == []  # an aborted attempt is no dropped link
+
+
+# --- Disconnect callback ----------------------------------------------------------
+
+
+def connected_wilink():
+    """A WiLinkController connected to ``gatt.services`` and the drops it reported."""
+    drops = []
+
+    async def scenario():
+        wilink = WiLinkController()
+        wilink.register_disconnect_callback(lambda: drops.append(True))
+        await wilink.connect(BLEDevice(MAC, "Walkingpad", {}))
+        return wilink
+
+    return asyncio.run(scenario()), drops
+
+
+@pytest.mark.parametrize("layout", ["a1", "fe00"])
+def test_disconnect_callback_goes_to_establish_connection(gatt, layout):
+    gatt.services = a1_services() if layout == "a1" else fe00_services()
+    wilink, drops = connected_wilink()
+    client = gatt.clients[0]
+    assert not hasattr(client, "set_disconnected_callback")  # as in Bleak 3
+    assert client.disconnected_callback == wilink._on_ble_disconnect
+    assert wilink.connected
+    client.drop()
+    assert not wilink.connected
+    assert drops == [True]
+
+
+def test_intended_disconnect_reports_no_drop(gatt):
+    gatt.services = fe00_services()
+    wilink, drops = connected_wilink()
+    asyncio.run(wilink.disconnect())
+    assert gatt.clients[0].disconnects == 1
+    assert not wilink.connected
+    assert drops == []
+
+
+def test_failed_connect_closes_the_link_and_reports_no_drop(gatt):
+    async def hook(client):
+        client.notify_error = BleakError("subscribe failed")
+
+    gatt.connect_hook = hook
+    drops = []
+    wilink = WiLinkController()
+    wilink.register_disconnect_callback(lambda: drops.append(True))
+    with pytest.raises(BleakError, match="subscribe failed"):
+        asyncio.run(wilink.connect(BLEDevice(MAC, "WPA1F", {})))
+    assert gatt.clients[0].disconnects == 1
+    assert not wilink.connected
+    assert drops == []
 
 
 # --- Naming scenarios -----------------------------------------------------------

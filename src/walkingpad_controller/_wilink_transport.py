@@ -71,14 +71,16 @@ class WiLinkTransport(Controller):
         self._assembler = A1FrameAssembler()
         self._reuse_connection = False
 
-    async def connect(self, address=None):
+    async def connect(self, address=None, disconnected_callback=None):
         """Connect, unless run() already did and only hands over to ph4.
 
         A BLEDevice is connected through bleak-retry-connector like the
         other backends. ph4's own connect is a single bare
         ``BleakClient.connect(timeout=10)``: no retries or backoff, no
         connection-slot handling, and Home Assistant logs a warning for it.
-        Plain addresses still go to ph4.
+        ``disconnected_callback`` is handed to the BleakClient there; Bleak
+        has no way to set it later. Plain addresses still go to ph4, which
+        takes no callback.
         """
         if self._reuse_connection:
             return True
@@ -87,12 +89,18 @@ class WiLinkTransport(Controller):
             return await super().connect(address)
         self.client = None
         self.client = await establish_connection(
-            BleakClient, address, address.name or address.address
+            BleakClient,
+            address,
+            address.name or address.address,
+            disconnected_callback=disconnected_callback,
         )
         return True
 
-    async def run(self, address=None):
+    async def run(self, address=None, disconnected_callback=None):
         """Connect, choose the transport from the GATT layout and subscribe.
+
+        ``disconnected_callback`` goes to connect(); Bleak calls it with the
+        client once the link is gone, also after a failed attempt here.
 
         Any failure or cancellation, including during connect, closes the
         link before the original exception propagates. Otherwise an aborted
@@ -103,7 +111,7 @@ class WiLinkTransport(Controller):
         self.telemetry_only = False
         self._assembler.clear()
         try:
-            await self.connect(address)
+            await self.connect(address, disconnected_callback)
             services = list(self.client.services)
             chars = find_a1_characteristics(services)
             if chars is None:
