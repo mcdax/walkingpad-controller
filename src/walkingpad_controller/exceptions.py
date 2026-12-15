@@ -17,10 +17,12 @@ class ProtocolMismatchError(BleakError):
 
 
 class FtmsOfferedError(ProtocolMismatchError):
-    """The Sperax backend refused a device that offers FTMS (0x1826).
+    """Sperax was refused for a device that offers (or has shown) FTMS 0x1826.
 
-    Some FTMS pads offer the Sperax service 0xFFF0 as well. The controller
-    takes this as proof of an FTMS device and never picks Sperax for it again.
+    Some FTMS pads offer the Sperax service 0xFFF0 as well. Raised by the
+    Sperax backend when a link offers 0x1826, and by the controller when it
+    would pick Sperax for a device that has shown FTMS before. The controller
+    then assumes FTMS and never picks Sperax for it again.
     """
 
 

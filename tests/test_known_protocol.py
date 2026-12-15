@@ -432,16 +432,16 @@ def test_stored_sperax_on_an_ftms_pad_with_fff0_reconnects_via_ftms(ble, ftms_se
 def test_fresh_probe_with_incomplete_table_does_not_stick_to_sperax(
     ble, stale_probe, ftms_setup_ok
 ):
-    # The probe sees only 0xFFF0, the live link the full table: forget the
-    # probe result, the next call probes again and finds FTMS.
+    # The probe sees only 0xFFF0, the live link the full table: Sperax
+    # refuses it, which is positive FTMS evidence, so the next call uses FTMS.
     ble.services = z3_services()
     stale_probe.services = sperax_services()
     c = controller(None)
     with pytest.raises(ProtocolMismatchError):
         asyncio.run(c.connect())
-    assert c.protocol is ProtocolType.UNKNOWN
+    assert c.protocol is ProtocolType.FTMS
     asyncio.run(c.connect())
-    assert ble.log == ["probe", "sperax", "probe", "ftms"]
+    assert ble.log == ["probe", "sperax", "ftms"]
     assert c.protocol is ProtocolType.FTMS
 
 
@@ -652,6 +652,131 @@ def test_p3max_by_name_ignores_an_ftms_hint(ble):
     assert ble.log == ["sperax"]
     assert c.protocol is ProtocolType.SPERAX
     assert c.connected
+
+
+# --- One guard where Sperax is selected (review round 3 of PR #40) -----------
+
+
+def test_sperax_backend_reports_ftms_even_without_fff0(ble):
+    from walkingpad_controller.exceptions import FtmsOfferedError
+    from walkingpad_controller.sperax import SperaxController
+
+    ble.services = ftms_services()  # 0x1826, but 0xFFF0 not listed (yet)
+    sperax = SperaxController()
+    with pytest.raises(FtmsOfferedError):
+        asyncio.run(sperax.connect(BLEDevice(MAC, None, {})))
+    assert sperax.ftms_offered
+    assert ble.clients[0].disconnects == 1
+
+
+def test_stored_sperax_with_ftms_but_no_fff0_never_falls_back_to_sperax(
+    ble, ftms_setup_ok
+):
+    # Stored Sperax; the live link lists 0x1826 without 0xFFF0; the probe
+    # and the next link only list 0xFFF0. The 0x1826 must count as evidence.
+    c = controller(None)
+    c.set_known_protocol(ProtocolType.SPERAX)
+    ble.queue = [ftms_services()]
+    ble.services = sperax_services()
+    with pytest.raises(ProtocolMismatchError, match="incomplete service table"):
+        asyncio.run(c.connect())
+    assert ble.log == ["sperax", "probe"]
+    assert c.protocol is ProtocolType.FTMS
+    with pytest.raises(ProtocolMismatchError, match="incomplete service table"):
+        asyncio.run(c.connect())
+    assert ble.log == ["sperax", "probe", "ftms", "probe"]
+    assert c._sperax is None
+    assert not c.connected
+
+
+def test_cancelled_close_of_a_refused_link_keeps_the_evidence(ble, monkeypatch):
+    # Cancelled while the Sperax backend closes a refused 0x1826 + 0xFFF0
+    # link: the link is still closed, the caller sees the cancellation, and
+    # the next 0xFFF0-only link is not connected via Sperax.
+    closing, release = asyncio.Event(), asyncio.Event()
+
+    class SlowCloseClient(FakeClient):
+        async def disconnect(self):
+            closing.set()
+            await release.wait()
+            return await super().disconnect()
+
+    from walkingpad_controller import sperax as sperax_mod
+
+    fake = sperax_mod.establish_connection  # the ``ble`` fixture's fake
+    slow = []
+
+    async def establish_connection(client_cls, device, name, **kwargs):
+        if slow:
+            return await fake(client_cls, device, name, **kwargs)
+        ble.log.append("sperax")
+        slow.append(SlowCloseClient(z3_services()))
+        return slow[0]
+
+    monkeypatch.setattr(sperax_mod, "establish_connection", establish_connection)
+    c = controller(None)
+    c.set_known_protocol(ProtocolType.SPERAX)
+
+    async def scenario():
+        task = asyncio.create_task(c.connect())
+        await closing.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert slow[0].is_connected  # still closing
+        release.set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+    assert slow[0].disconnects == 1
+    assert not slow[0].is_connected  # the shielded close finished
+    assert c._sperax is None
+    ble.services = sperax_services()
+    with pytest.raises(ProtocolMismatchError, match="incomplete service table"):
+        asyncio.run(c.connect())
+    assert ble.log == ["sperax", "probe"]  # no second Sperax connection
+    assert c.protocol is ProtocolType.FTMS
+    assert c._sperax is None
+
+
+@pytest.mark.parametrize("hint", [ProtocolType.SPERAX, "sperax"])
+def test_reapplied_sperax_hint_after_ftms_evidence_is_refused(ble, stale_probe, hint):
+    # A probe showed FTMS, the live link disagreed: UNKNOWN, but 0x1826 was
+    # seen. A Sperax hint applied afterwards must not lead to Sperax.
+    stale_probe.services = ftms_services()
+    ble.services = sperax_services()
+    c = controller(None)
+    with pytest.raises(ProtocolMismatchError):
+        asyncio.run(c.connect())
+    assert c.protocol is ProtocolType.UNKNOWN
+    c.set_known_protocol(hint)
+    with pytest.raises(ProtocolMismatchError, match="incomplete service table"):
+        asyncio.run(c.connect())
+    assert ble.log == ["probe", "ftms", "probe"]
+    assert "sperax" not in ble.log
+    assert c.protocol is ProtocolType.FTMS
+    assert c._sperax is None
+
+
+def test_sperax_hint_is_ignored_after_a_refused_dual_service_link(
+    ble, stale_probe, ftms_setup_ok
+):
+    # The reviewer's sequence: a 0xFFF0-only probe, then Sperax refuses the
+    # 0x1826 + 0xFFF0 link. The controller now knows FTMS, so a stored
+    # Sperax hint applied afterwards cannot bring Sperax back.
+    ble.services = z3_services()
+    stale_probe.services = sperax_services()
+    c = controller(None)
+    with pytest.raises(ProtocolMismatchError):
+        asyncio.run(c.connect())
+    c.set_known_protocol(ProtocolType.SPERAX)
+    assert c.protocol is ProtocolType.FTMS
+    ble.services = sperax_services()
+    with pytest.raises(ProtocolMismatchError, match="incomplete service table"):
+        asyncio.run(c.connect())
+    assert ble.log == ["probe", "sperax", "ftms", "probe"]
+    assert c._sperax is None
 
 
 # --- WiLink transport connects through bleak-retry-connector -----------------
