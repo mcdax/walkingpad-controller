@@ -7,6 +7,7 @@ fake that hands out a client with a chosen GATT layout.
 from __future__ import annotations
 
 import asyncio
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -338,14 +339,14 @@ def test_mismatch_of_a_probed_protocol_is_forgotten(ble, stale_probe):
 
 
 def test_mismatch_after_reprobing_a_stale_hint_is_forgotten(ble, stale_probe):
-    # Stored FTMS is stale, the re-probe is stale too: nothing usable is
+    # Stored Sperax is stale, the re-probe is stale too: nothing usable is
     # left, and the next call probes again instead of reusing the re-probe.
     c = controller()
-    c.set_known_protocol(ProtocolType.FTMS)
-    stale_probe.services = sperax_services()
+    c.set_known_protocol(ProtocolType.SPERAX)
+    stale_probe.services = ftms_services()
     with pytest.raises(ProtocolMismatchError):
         asyncio.run(c.connect())
-    assert ble.log == ["ftms", "probe", "sperax"]
+    assert ble.log == ["sperax", "probe", "ftms"]
     assert c.protocol is ProtocolType.UNKNOWN
     asyncio.run(c.connect())
     assert ble.log[3:] == ["probe", "wilink"]
@@ -381,6 +382,127 @@ def test_probe_result_survives_an_unreachable_backend(ble, stale_probe):
     ble.reachable = True
     asyncio.run(c.connect())
     assert ble.log == ["probe", "wilink", "wilink"]
+
+
+# --- FTMS pads that also offer the Sperax service (issue #32) ----------------
+
+
+def z3_services():
+    """FTMS plus the Sperax vendor service, like the Z3 Hybrid (KS-AP-ZQ3)."""
+    return [
+        service(GENERIC_ACCESS),
+        service(FTMS_SERVICE_UUID),
+        service(SPERAX_SERVICE_UUID),
+    ]
+
+
+def test_sperax_backend_refuses_a_device_with_ftms_and_closes_the_link(ble):
+    from walkingpad_controller.sperax import SperaxController
+
+    ble.services = z3_services()
+    sperax = SperaxController()
+    with pytest.raises(ProtocolMismatchError, match="0x1826"):
+        asyncio.run(sperax.connect(BLEDevice(MAC, None, {})))
+    assert ble.log == ["sperax"]
+    assert ble.clients[0].disconnects == 1
+    assert ble.clients[0].notify == []  # no Sperax setup on the FTMS pad
+    assert not sperax.connected
+
+
+def test_stored_sperax_on_an_ftms_pad_with_fff0_reconnects_via_ftms(ble, ftms_setup_ok):
+    # Misdetected once (issue #32): the stored hint must not stick.
+    ble.services = z3_services()
+    c = controller(None)
+    c.set_known_protocol(ProtocolType.SPERAX)
+    asyncio.run(c.connect())
+    assert ble.log == ["sperax", "probe", "ftms"]  # one re-probe
+    assert c.protocol is ProtocolType.FTMS
+    assert c.connected
+    assert c._sperax is None
+    assert ble.clients[0].disconnects == 1  # the refused Sperax link is closed
+
+
+def test_fresh_probe_with_incomplete_table_does_not_stick_to_sperax(
+    ble, stale_probe, ftms_setup_ok
+):
+    # The probe sees only 0xFFF0, the live link the full table: forget the
+    # probe result, the next call probes again and finds FTMS.
+    ble.services = z3_services()
+    stale_probe.services = sperax_services()
+    c = controller(None)
+    with pytest.raises(ProtocolMismatchError):
+        asyncio.run(c.connect())
+    assert c.protocol is ProtocolType.UNKNOWN
+    asyncio.run(c.connect())
+    assert ble.log == ["probe", "sperax", "probe", "ftms"]
+    assert c.protocol is ProtocolType.FTMS
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_known_ftms_is_not_replaced_by_sperax(ble, ftms_setup_ok, confirmed):
+    # Right after power-on the pad may list 0xFFF0 without 0x1826. A known
+    # FTMS protocol must survive that instead of switching to Sperax.
+    c = controller(None)
+    if confirmed:
+        ble.services = z3_services()
+        c.set_known_protocol(ProtocolType.FTMS)
+        asyncio.run(c.connect())
+        asyncio.run(c.disconnect())
+        ble.log.clear()
+    else:
+        c.set_known_protocol(ProtocolType.FTMS)
+    ble.services = sperax_services()
+    with pytest.raises(ProtocolMismatchError, match="incomplete service table"):
+        asyncio.run(c.connect())
+    assert ble.log == ["ftms", "probe"]  # no Sperax connection
+    assert c.protocol is ProtocolType.FTMS
+    assert not c.connected
+    assert c._backend is None
+    assert all(client.disconnects == 1 for client in ble.clients)
+    # Once the table is complete again, FTMS connects without probing.
+    ble.services = z3_services()
+    asyncio.run(c.connect())
+    assert ble.log == ["ftms", "probe", "ftms"]
+    assert c.protocol is ProtocolType.FTMS
+    assert c.connected
+
+
+def test_kept_ftms_hint_stays_withdrawable(ble, ftms_setup_ok):
+    # The kept FTMS is still the unconfirmed hint, not a confirmation.
+    c = controller(None)
+    c.set_known_protocol(ProtocolType.FTMS)
+    ble.services = sperax_services()
+    with pytest.raises(ProtocolMismatchError):
+        asyncio.run(c.connect())
+    c.set_known_protocol(None)
+    assert c.protocol is ProtocolType.UNKNOWN
+
+
+def test_p3max_by_name_still_uses_sperax(ble):
+    ble.services = sperax_services()
+    c = controller("SPERAX_P3MAX")
+    asyncio.run(c.connect())
+    assert ble.log == ["sperax"]
+    assert c.protocol is ProtocolType.SPERAX
+    assert c.connected
+
+
+def test_unknown_name_with_only_fff0_is_still_sperax(ble):
+    ble.services = sperax_services()
+    c = controller(None)
+    asyncio.run(c.connect())
+    assert ble.log == ["probe", "sperax"]
+    assert c.protocol is ProtocolType.SPERAX
+    assert c.connected
+
+
+def test_probe_logs_the_services_it_found(ble, caplog):
+    ble.services = z3_services()
+    c = controller(None)
+    with caplog.at_level(logging.DEBUG, logger="walkingpad_controller.controller"):
+        assert asyncio.run(c._detect_protocol_from_probe()) is ProtocolType.FTMS
+    assert FTMS_SERVICE_UUID in caplog.text
+    assert SPERAX_SERVICE_UUID in caplog.text
 
 
 # --- WiLink transport connects through bleak-retry-connector -----------------

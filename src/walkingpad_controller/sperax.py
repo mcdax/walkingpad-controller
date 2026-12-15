@@ -44,6 +44,7 @@ from bleak_retry_connector import establish_connection
 
 from ._callbacks import fire_callbacks
 from .const import (
+    FTMS_SERVICE_UUID,
     SPERAX_NOTIFY_UUID,
     SPERAX_SERVICE_UUID,
     SPERAX_WRITE_UUID,
@@ -303,12 +304,16 @@ class SperaxController:
         _LOGGER.info("Sperax: Connected to %s", ble_device.address)
 
         try:
-            if not any(
-                service.uuid.lower() == SPERAX_SERVICE_UUID
-                for service in self._client.services
-            ):
+            service_uuids = {service.uuid.lower() for service in self._client.services}
+            if SPERAX_SERVICE_UUID not in service_uuids:
                 raise ProtocolMismatchError(
                     "Sperax: the device has no Sperax service (0xFFF0)"
+                )
+            if FTMS_SERVICE_UUID in service_uuids:
+                # Some FTMS pads (e.g. the Z3 Hybrid, KS-AP-ZQ3) offer 0xFFF0
+                # too but ignore Sperax commands; the P3 Max has no 0x1826.
+                raise ProtocolMismatchError(
+                    "Sperax: the device offers FTMS (0x1826); it is an FTMS device"
                 )
             # Subscribe to status notifications (0xFFF1) then say hello (0x01).
             await self._client.start_notify(SPERAX_NOTIFY_UUID, self._on_notify)

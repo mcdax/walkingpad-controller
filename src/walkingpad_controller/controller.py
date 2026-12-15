@@ -294,6 +294,11 @@ class WalkingPadController:
                 self._name,
             )
             service_uuids = {s.uuid.lower() for s in client.services}
+            _LOGGER.debug(
+                "Probe of %s found services: %s",
+                self._ble_device.address,
+                ", ".join(sorted(service_uuids)) or "none",
+            )
             protocol = self._detect_protocol_from_services(service_uuids)
             if protocol == ProtocolType.UNKNOWN and is_a1_layout(client.services):
                 _LOGGER.info(
@@ -374,6 +379,11 @@ class WalkingPadController:
         via ``set_known_protocol``, probed, or confirmed by an earlier
         connection) is detected again with one probe per call. A protocol
         that still doesn't fit is forgotten, so the next call probes again.
+        A known FTMS protocol is never replaced by Sperax this way: FTMS
+        pads can offer the Sperax service 0xFFF0 too, so a re-probe that
+        finds only 0xFFF0 saw an incomplete service table (e.g. right after
+        power-on). FTMS is kept and ``ProtocolMismatchError`` raised, so
+        the caller retries later.
 
         Raises:
             BleakError: If the BLE connection fails after all retries,
@@ -424,7 +434,25 @@ class WalkingPadController:
                     self._ble_device.address,
                     err,
                 )
+                known, known_source = self._protocol, self._protocol_source
                 await self._probe_protocol()
+                if (
+                    known == ProtocolType.FTMS
+                    and self._protocol == ProtocolType.SPERAX
+                ):
+                    # FTMS pads offer 0xFFF0 too (e.g. the Z3 Hybrid); a
+                    # table with 0xFFF0 but no 0x1826 is incomplete, not a
+                    # Sperax device. Keep FTMS and let the caller retry.
+                    self._set_protocol(known, known_source)
+                    _LOGGER.warning(
+                        "Probe of %s found the Sperax service but no FTMS "
+                        "service; keeping FTMS (incomplete service table?)",
+                        self._ble_device.address,
+                    )
+                    raise ProtocolMismatchError(
+                        f"{self._ble_device.address}: incomplete service table "
+                        "(FTMS 0x1826 missing); keeping FTMS, try again later"
+                    ) from err
                 try:
                     await self._connect_backend()
                 except ProtocolMismatchError:
