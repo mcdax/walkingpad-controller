@@ -51,7 +51,11 @@ from .const import (
     OperatingMode,
     ProtocolType,
 )
-from .exceptions import ProtocolMismatchError, UnknownProtocolError
+from .exceptions import (
+    FtmsOfferedError,
+    ProtocolMismatchError,
+    UnknownProtocolError,
+)
 from .ftms import FTMSController, supports_sound
 from .models import TreadmillStatus
 
@@ -83,6 +87,11 @@ class WalkingPadController:
         # it is UNKNOWN). Decides what connect() does when the live GATT
         # layout doesn't fit it.
         self._protocol_source: str | None = None
+        # True once the device was known as FTMS (name, hint, probe or
+        # connection) or any service table showed FTMS 0x1826 (including a
+        # link the Sperax backend refused): Sperax is then never picked
+        # automatically for it again (see _probe_protocol).
+        self._ftms_seen = False
         self._connected = False
         self._lock = asyncio.Lock()
 
@@ -299,6 +308,8 @@ class WalkingPadController:
                 self._ble_device.address,
                 ", ".join(sorted(service_uuids)) or "none",
             )
+            if FTMS_SERVICE_UUID.lower() in service_uuids:
+                self._ftms_seen = True
             protocol = self._detect_protocol_from_services(service_uuids)
             if protocol == ProtocolType.UNKNOWN and is_a1_layout(client.services):
                 _LOGGER.info(
@@ -361,15 +372,37 @@ class WalkingPadController:
         """Use ``protocol``, learned from ``source`` (a _FROM_* value)."""
         self._protocol = protocol
         self._protocol_source = None if protocol == ProtocolType.UNKNOWN else source
+        if protocol == ProtocolType.FTMS:
+            self._ftms_seen = True
 
     async def _probe_protocol(self) -> None:
         """Detect the protocol with a probe connection and use it.
 
         The protocol is UNKNOWN while probing, so a probe that cannot reach
         the device leaves nothing stale behind.
+
+        Raises:
+            ProtocolMismatchError: If the probe finds Sperax on a device
+                that has shown FTMS before (protocol is FTMS then).
         """
         self._set_protocol(ProtocolType.UNKNOWN, _FROM_PROBE)
-        self._set_protocol(await self._detect_protocol_from_probe(), _FROM_PROBE)
+        protocol = await self._detect_protocol_from_probe()
+        if protocol == ProtocolType.SPERAX and self._ftms_seen:
+            # Positive evidence wins: FTMS pads offer 0xFFF0 too (e.g. the
+            # Z3 Hybrid), so 0xFFF0 without 0x1826 on a device known as FTMS
+            # is an incomplete table (e.g. right after power-on), not a
+            # Sperax device. Assume FTMS and let the caller retry.
+            self._set_protocol(ProtocolType.FTMS, _FROM_PROBE)
+            _LOGGER.warning(
+                "Probe of %s found the Sperax service but no FTMS service on an "
+                "FTMS device; assuming FTMS (incomplete service table)",
+                self._ble_device.address,
+            )
+            raise ProtocolMismatchError(
+                f"{self._ble_device.address}: incomplete service table "
+                "(FTMS 0x1826 missing); keeping FTMS, try again later"
+            )
+        self._set_protocol(protocol, _FROM_PROBE)
 
     async def connect(self) -> None:
         """Connect to the device, auto-detecting protocol if needed.
@@ -379,11 +412,12 @@ class WalkingPadController:
         via ``set_known_protocol``, probed, or confirmed by an earlier
         connection) is detected again with one probe per call. A protocol
         that still doesn't fit is forgotten, so the next call probes again.
-        A known FTMS protocol is never replaced by Sperax this way: FTMS
-        pads can offer the Sperax service 0xFFF0 too, so a re-probe that
-        finds only 0xFFF0 saw an incomplete service table (e.g. right after
-        power-on). FTMS is kept and ``ProtocolMismatchError`` raised, so
-        the caller retries later.
+        FTMS pads can offer the Sperax service 0xFFF0 too: once the device
+        was known as FTMS or a service table showed FTMS 0x1826, Sperax is
+        never picked automatically (a table with only 0xFFF0 is taken as
+        incomplete, FTMS is assumed and ``ProtocolMismatchError`` raised),
+        and a known FTMS protocol is only replaced by a successful
+        connection with another protocol.
 
         Raises:
             BleakError: If the BLE connection fails after all retries,
@@ -435,28 +469,19 @@ class WalkingPadController:
                     err,
                 )
                 known, known_source = self._protocol, self._protocol_source
-                await self._probe_protocol()
-                if (
-                    known == ProtocolType.FTMS
-                    and self._protocol == ProtocolType.SPERAX
-                ):
-                    # FTMS pads offer 0xFFF0 too (e.g. the Z3 Hybrid); a
-                    # table with 0xFFF0 but no 0x1826 is incomplete, not a
-                    # Sperax device. Keep FTMS and let the caller retry.
-                    self._set_protocol(known, known_source)
-                    _LOGGER.warning(
-                        "Probe of %s found the Sperax service but no FTMS "
-                        "service; keeping FTMS (incomplete service table?)",
-                        self._ble_device.address,
-                    )
-                    raise ProtocolMismatchError(
-                        f"{self._ble_device.address}: incomplete service table "
-                        "(FTMS 0x1826 missing); keeping FTMS, try again later"
-                    ) from err
                 try:
-                    await self._connect_backend()
-                except ProtocolMismatchError:
-                    self._set_protocol(ProtocolType.UNKNOWN, _FROM_PROBE)
+                    await self._probe_protocol()
+                    try:
+                        await self._connect_backend()
+                    except ProtocolMismatchError:
+                        self._set_protocol(ProtocolType.UNKNOWN, _FROM_PROBE)
+                        raise
+                except BaseException:
+                    # A known FTMS protocol only gives way to a successful
+                    # connection; anything inconclusive (incomplete table,
+                    # unreachable, cancelled) keeps it, source included.
+                    if known == ProtocolType.FTMS:
+                        self._set_protocol(known, known_source)
                     raise
 
             self._set_protocol(self._protocol, _FROM_CONNECTION)
@@ -558,11 +583,15 @@ class WalkingPadController:
         """Connect using the Sperax / WLT6200 protocol with retry logic."""
         from .sperax import SperaxController
 
-        self._sperax = await self._connect_with_retries(
-            "Sperax",
-            SperaxController,
-            lambda sperax: sperax.connect(self._ble_device),
-        )
+        try:
+            self._sperax = await self._connect_with_retries(
+                "Sperax",
+                SperaxController,
+                lambda sperax: sperax.connect(self._ble_device),
+            )
+        except FtmsOfferedError:
+            self._ftms_seen = True
+            raise
 
     async def disconnect(self) -> None:
         """Disconnect from the device.

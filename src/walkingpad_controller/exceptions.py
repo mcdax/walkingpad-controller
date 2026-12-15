@@ -16,6 +16,14 @@ class ProtocolMismatchError(BleakError):
     """
 
 
+class FtmsOfferedError(ProtocolMismatchError):
+    """The Sperax backend refused a device that offers FTMS (0x1826).
+
+    Some FTMS pads offer the Sperax service 0xFFF0 as well. The controller
+    takes this as proof of an FTMS device and never picks Sperax for it again.
+    """
+
+
 class UnknownProtocolError(RuntimeError):
     """The device was reachable but offers none of the supported protocols.
 

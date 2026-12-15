@@ -51,7 +51,7 @@ from .const import (
     BeltState,
     OperatingMode,
 )
-from .exceptions import ProtocolMismatchError
+from .exceptions import FtmsOfferedError, ProtocolMismatchError
 from .models import DeviceCapabilities, SpeedRange, TreadmillStatus
 
 _LOGGER = logging.getLogger(__name__)
@@ -312,7 +312,7 @@ class SperaxController:
             if FTMS_SERVICE_UUID in service_uuids:
                 # Some FTMS pads (e.g. the Z3 Hybrid, KS-AP-ZQ3) offer 0xFFF0
                 # too but ignore Sperax commands; the P3 Max has no 0x1826.
-                raise ProtocolMismatchError(
+                raise FtmsOfferedError(
                     "Sperax: the device offers FTMS (0x1826); it is an FTMS device"
                 )
             # Subscribe to status notifications (0xFFF1) then say hello (0x01).

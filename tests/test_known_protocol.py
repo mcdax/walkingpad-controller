@@ -50,19 +50,26 @@ def ble(monkeypatch):
 
     ``ble.services`` is its GATT layout; ``ble.reachable = False`` makes every
     connection fail like a device no scanner has seen. ``ble.log`` records
-    which path connected: "probe", "wilink", "ftms" or "sperax".
+    which path connected: "probe", "wilink", "ftms" or "sperax". Entries in
+    ``ble.queue`` are used first, one per connection: a GATT layout, or an
+    exception to raise.
     """
-    state = SimpleNamespace(services=a1_services(), reachable=True, log=[], clients=[])
+    state = SimpleNamespace(
+        services=a1_services(), reachable=True, log=[], clients=[], queue=[]
+    )
 
     def fake(path):
         async def establish_connection(client_cls, device, name, **kwargs):
             state.log.append(path)
+            services = state.queue.pop(0) if state.queue else state.services
+            if isinstance(services, BaseException):
+                raise services
             if not state.reachable:
                 raise BleakError(
                     f"{name} - {device.address}: Failed to connect after 9 attempt(s): "
                     "no scanner currently has it in its discovered devices"
                 )
-            client = FakeClient(state.services)
+            client = FakeClient(services)
             state.clients.append(client)
             return client
 
@@ -503,6 +510,148 @@ def test_probe_logs_the_services_it_found(ble, caplog):
         assert asyncio.run(c._detect_protocol_from_probe()) is ProtocolType.FTMS
     assert FTMS_SERVICE_UUID in caplog.text
     assert SPERAX_SERVICE_UUID in caplog.text
+
+
+# --- Positive FTMS evidence wins (review of PR #40) --------------------------
+
+
+def connected_via_ftms(ble):
+    """A controller whose FTMS protocol was confirmed by a connection."""
+    ble.services = z3_services()
+    c = controller(None)
+    c.set_known_protocol(ProtocolType.FTMS)
+    asyncio.run(c.connect())
+    asyncio.run(c.disconnect())
+    assert c._protocol_source == "connection"
+    ble.log.clear()
+    return c
+
+
+def test_ftms_seen_by_the_sperax_backend_is_not_discarded(ble, ftms_setup_ok):
+    # Stored Sperax; the live link shows 0x1826 + 0xFFF0 and Sperax refuses.
+    # The re-probe and the next live link only show 0xFFF0 (incomplete):
+    # that must not end up connected via Sperax.
+    c = controller(None)
+    c.set_known_protocol(ProtocolType.SPERAX)
+    ble.queue = [z3_services()]  # the Sperax link, then only 0xFFF0
+    ble.services = sperax_services()
+    with pytest.raises(ProtocolMismatchError, match="incomplete service table"):
+        asyncio.run(c.connect())
+    assert ble.log == ["sperax", "probe"]
+    assert c.protocol is ProtocolType.FTMS
+    with pytest.raises(ProtocolMismatchError, match="incomplete service table"):
+        asyncio.run(c.connect())
+    assert ble.log == ["sperax", "probe", "ftms", "probe"]
+    assert c.protocol is ProtocolType.FTMS
+    assert not c.connected
+    assert c._sperax is None
+    # Complete table again: FTMS connects.
+    ble.services = z3_services()
+    asyncio.run(c.connect())
+    assert ble.log[-1] == "ftms"
+    assert c.protocol is ProtocolType.FTMS
+    assert c.connected
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_known_ftms_survives_a_reprobe_that_sees_ftms(ble, ftms_setup_ok, confirmed):
+    # Known FTMS; live link 0xFFF0 only; the re-probe sees FTMS; the second
+    # live link 0xFFF0 only again. FTMS stays (with its source), and the
+    # next call never connects via Sperax.
+    if confirmed:
+        c = connected_via_ftms(ble)
+    else:
+        c = controller(None)
+        c.set_known_protocol(ProtocolType.FTMS)
+    source = c._protocol_source
+    ble.queue = [sperax_services(), z3_services(), sperax_services()]
+    ble.services = sperax_services()
+    with pytest.raises(ProtocolMismatchError):
+        asyncio.run(c.connect())
+    assert ble.log == ["ftms", "probe", "ftms"]
+    assert c.protocol is ProtocolType.FTMS
+    assert c._protocol_source == source
+    with pytest.raises(ProtocolMismatchError, match="incomplete service table"):
+        asyncio.run(c.connect())
+    assert ble.log[3:] == ["ftms", "probe"]
+    assert "sperax" not in ble.log
+    assert c.protocol is ProtocolType.FTMS
+    assert c._protocol_source == source
+
+
+def test_unreachable_reprobe_keeps_known_ftms(ble, ftms_setup_ok):
+    c = connected_via_ftms(ble)
+    ble.queue = [sperax_services(), BleakError("probe: device not found")]
+    with pytest.raises(BleakError, match="device not found") as excinfo:
+        asyncio.run(c.connect())
+    assert not isinstance(excinfo.value, ProtocolMismatchError)
+    assert ble.log == ["ftms", "probe"]
+    assert c.protocol is ProtocolType.FTMS
+    assert c._protocol_source == "connection"
+    asyncio.run(c.connect())  # complete table again: FTMS, no probe
+    assert ble.log == ["ftms", "probe", "ftms"]
+    assert c.connected
+
+
+def test_timeout_of_the_reprobe_keeps_known_ftms(ble, ftms_setup_ok):
+    c = controller(None)
+    c.set_known_protocol(ProtocolType.FTMS)
+    ble.queue = [sperax_services(), TimeoutError()]
+    with pytest.raises(TimeoutError):
+        asyncio.run(c.connect())
+    assert c.protocol is ProtocolType.FTMS
+    assert c._protocol_source == "hint"
+
+
+def test_cancelled_reprobe_keeps_known_ftms(ble, ftms_setup_ok, monkeypatch):
+    c = connected_via_ftms(ble)
+    ble.services = sperax_services()
+    probing = asyncio.Event()
+
+    async def hanging_probe(*args, **kwargs):
+        ble.log.append("probe")
+        probing.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(controller_mod, "establish_connection", hanging_probe)
+
+    async def scenario():
+        task = asyncio.create_task(c.connect())
+        await probing.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    assert ble.log == ["ftms", "probe"]
+    assert c.protocol is ProtocolType.FTMS
+    assert c._protocol_source == "connection"
+
+
+@pytest.mark.parametrize(
+    ("services", "remote_control"), [(fe00_services, True), (a1_services, False)]
+)
+def test_validated_wilink_transition_replaces_known_ftms(
+    ble, ftms_setup_ok, services, remote_control
+):
+    c = connected_via_ftms(ble)
+    ble.services = services()
+    asyncio.run(c.connect())
+    assert ble.log == ["ftms", "probe", "wilink"]
+    assert c.protocol is ProtocolType.WILINK
+    assert c._protocol_source == "connection"
+    assert c.supports_remote_control is remote_control
+    assert c.connected
+
+
+def test_p3max_by_name_ignores_an_ftms_hint(ble):
+    ble.services = sperax_services()
+    c = controller("SPERAX_P3MAX")
+    c.set_known_protocol(ProtocolType.FTMS)
+    asyncio.run(c.connect())
+    assert ble.log == ["sperax"]
+    assert c.protocol is ProtocolType.SPERAX
+    assert c.connected
 
 
 # --- WiLink transport connects through bleak-retry-connector -----------------
