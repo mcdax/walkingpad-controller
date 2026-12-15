@@ -613,6 +613,11 @@ class WalkingPadController:
         self._sperax = await self._connect_with_retries(
             "Sperax", SperaxController, connect
         )
+        # Connected: the backend found no 0x1826 on this live table, and only
+        # the name could get us here despite earlier evidence (e.g. a stale
+        # FTMS hint before the name was known). Drop that evidence, or the
+        # next reconnect (source "connection", not "name") would refuse it.
+        self._ftms_seen = False
 
     async def disconnect(self) -> None:
         """Disconnect from the device.

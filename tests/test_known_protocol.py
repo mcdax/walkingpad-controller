@@ -654,6 +654,22 @@ def test_p3max_by_name_ignores_an_ftms_hint(ble):
     assert c.connected
 
 
+def test_p3max_named_late_reconnects_despite_a_stale_ftms_hint(ble):
+    # No BLE name at first, a stale FTMS hint, then the name shows up: the
+    # name-based Sperax connection must also hold on the next reconnect.
+    ble.services = sperax_services()
+    c = controller(None, entry_name="Living room")
+    c.set_known_protocol(ProtocolType.FTMS)
+    c.set_name("SPERAX_P3MAX")
+    asyncio.run(c.connect())
+    assert c.protocol is ProtocolType.SPERAX
+    asyncio.run(c.disconnect())
+    asyncio.run(c.connect())
+    assert ble.log == ["sperax", "sperax"]
+    assert c.protocol is ProtocolType.SPERAX
+    assert c.connected
+
+
 # --- One guard where Sperax is selected (review round 3 of PR #40) -----------
 
 
