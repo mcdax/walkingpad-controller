@@ -44,13 +44,14 @@ from bleak_retry_connector import establish_connection
 
 from ._callbacks import fire_callbacks
 from .const import (
+    FTMS_SERVICE_UUID,
     SPERAX_NOTIFY_UUID,
     SPERAX_SERVICE_UUID,
     SPERAX_WRITE_UUID,
     BeltState,
     OperatingMode,
 )
-from .exceptions import ProtocolMismatchError
+from .exceptions import FtmsOfferedError, ProtocolMismatchError
 from .models import DeviceCapabilities, SpeedRange, TreadmillStatus
 
 _LOGGER = logging.getLogger(__name__)
@@ -227,6 +228,13 @@ class SperaxController:
         # Set once the disconnect callbacks fired for the current link, so a
         # poll give-up and Bleak's own callback don't both report it.
         self._disconnect_reported = False
+        # True once a link offered FTMS 0x1826 and connect() refused it. Set
+        # before the link is closed, so a caller can learn it even if the
+        # close is cancelled (the cancellation replaces FtmsOfferedError).
+        self.ftms_offered = False
+        # Close of a link after a failed setup; runs to the end even if
+        # connect() is cancelled meanwhile.
+        self._setup_close: asyncio.Task | None = None
 
     # --- Properties ---
 
@@ -303,10 +311,17 @@ class SperaxController:
         _LOGGER.info("Sperax: Connected to %s", ble_device.address)
 
         try:
-            if not any(
-                service.uuid.lower() == SPERAX_SERVICE_UUID
-                for service in self._client.services
-            ):
+            service_uuids = {service.uuid.lower() for service in self._client.services}
+            if FTMS_SERVICE_UUID in service_uuids:
+                # Checked first, so an FTMS link is reported as such even if
+                # its table lacks 0xFFF0. Some FTMS pads (e.g. the Z3 Hybrid,
+                # KS-AP-ZQ3) offer 0xFFF0 too but ignore Sperax commands; the
+                # P3 Max has no 0x1826.
+                self.ftms_offered = True
+                raise FtmsOfferedError(
+                    "Sperax: the device offers FTMS (0x1826); it is an FTMS device"
+                )
+            if SPERAX_SERVICE_UUID not in service_uuids:
                 raise ProtocolMismatchError(
                     "Sperax: the device has no Sperax service (0xFFF0)"
                 )
@@ -323,12 +338,18 @@ class SperaxController:
                     "as a failed connect."
                 )
         except BaseException:
-            # Don't leak a connected client when setup fails or is cancelled.
-            try:
-                await self.disconnect()
-            except Exception:
-                _LOGGER.debug("Sperax: Error closing link after failed setup")
+            # Don't leak a connected client when setup fails or is cancelled:
+            # the close is shielded, so a cancellation during it still closes
+            # the link (and propagates to the caller).
+            self._setup_close = asyncio.ensure_future(self._close_after_failed_setup())
+            await asyncio.shield(self._setup_close)
             raise
+
+    async def _close_after_failed_setup(self) -> None:
+        try:
+            await self.disconnect()
+        except Exception:
+            _LOGGER.debug("Sperax: Error closing link after failed setup")
 
     async def disconnect(self) -> None:
         """Disconnect from the device."""
