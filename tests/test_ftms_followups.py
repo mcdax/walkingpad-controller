@@ -1045,3 +1045,34 @@ def test_status_event_supersedes_the_connect_check() -> None:
     c._on_machine_status(0, bytearray([0x02, 0x01]))  # STOP
     c._on_treadmill_data(0, _frame_with_elapsed(0.0, 140))
     assert c._paused is False
+
+
+# --- Treadmill Data without a speed field (More Data, bit 0) ---------------
+
+
+def test_frame_without_speed_keeps_speed_and_belt_state() -> None:
+    c = FTMSController()
+    c._on_treadmill_data(0, treadmill_frame(2.0))
+    seq = c._treadmill_data_seq
+    c._treadmill_data_event.clear()
+    c._on_treadmill_data(0, bytearray.fromhex("0120000000"))  # step count only
+    assert c.status.speed == 2.0
+    assert c.status.belt_state == BeltState.ACTIVE
+    # Not fresh speed telemetry for whoever is waiting on it.
+    assert c._treadmill_data_seq == seq
+    assert not c._treadmill_data_event.is_set()
+
+
+def test_frame_without_speed_still_updates_its_other_fields() -> None:
+    c = FTMSController()
+    c._on_treadmill_data(0, treadmill_frame(2.0))
+    c._on_treadmill_data(0, bytearray.fromhex("0120e80300"))
+    assert c.status.steps == 1000
+    assert c.status.speed == 2.0
+
+
+def test_frame_without_speed_leaves_the_connect_check_armed() -> None:
+    c = _just_connected()
+    c._on_treadmill_data(0, bytearray.fromhex("0120000000"))
+    c._on_treadmill_data(0, _frame_with_elapsed(0.0, 140))
+    assert c.status.belt_state == BeltState.PAUSED

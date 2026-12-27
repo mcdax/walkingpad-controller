@@ -764,42 +764,22 @@ class FTMSController:
         - Bit 13 (0x2000): 3 extra bytes — uint16 LE step count + 1 zero byte.
           The step counter is pressure-sensor based (only counts when walking).
         """
-        if len(data) < 4:
+        if len(data) < 2:
             return
 
-        offset = 0
-        flags = struct.unpack_from("<H", data, offset)[0]
-        offset += 2
+        flags = struct.unpack_from("<H", data, 0)[0]
+        offset = 2
 
-        # Instantaneous Speed - always present (UINT16, 0.01 km/h)
-        speed_raw = struct.unpack_from("<H", data, offset)[0]
-        self._status.speed = speed_raw / 100.0
-        self._treadmill_data_seq += 1
-        if self._status.speed > 0:
-            self._last_moving_seq = self._treadmill_data_seq
-        self._treadmill_data_event.set()
-        # Belt state derivation:
-        #   speed > 0           -> ACTIVE
-        #   speed = 0 + paused  -> PAUSED (session alive, awaiting resume)
-        #   speed = 0 + ~paused -> STOPPED (session ended or never started)
-        #
-        # `_paused` is set/cleared exclusively by `_on_machine_status` in
-        # response to FM Status events — NOT here. The previous version
-        # cleared it on every speed > 0 frame, which raced with the
-        # deceleration window after PAUSE: the FM Status PAUSE event
-        # would set _paused = True at speed ≈ 2.5, then every Treadmill
-        # Data frame during the 5-10 s decel cleared it again, leaving
-        # _paused = False by the time speed reached 0 and belt_state
-        # mis-reporting STOPPED instead of PAUSED.
-        if speed_raw == 0:
-            self._stopping = False
-        if speed_raw > 0:
-            self._status.belt_state = BeltState.ACTIVE
-        elif self._paused:
-            self._status.belt_state = BeltState.PAUSED
-        else:
-            self._status.belt_state = BeltState.STOPPED
-        offset += 2
+        # Instantaneous Speed (UINT16, 0.01 km/h) is present unless More Data
+        # is set. A frame without it says nothing about the belt, so speed and
+        # belt state stay as they are.
+        speed_raw: int | None = None
+        if not flags & TreadmillDataFlags.MORE_DATA:
+            if len(data) < 4:
+                return
+            speed_raw = struct.unpack_from("<H", data, offset)[0]
+            offset += 2
+            self._apply_speed(speed_raw)
 
         # Optional fields in spec order: (flag, size in bytes, handler).
         # A frame too short for a flagged field is truncated: stop there
@@ -834,7 +814,7 @@ class FTMSController:
                 handler(data, offset)
             offset += size
 
-        if self._check_pause_on_connect:
+        if self._check_pause_on_connect and speed_raw is not None:
             self._detect_pause_on_connect(speed_raw, flags)
 
         self._status.mode = 1  # FTMS is always manual mode
@@ -850,6 +830,35 @@ class FTMSController:
         )
 
         self._notify_status()
+
+    def _apply_speed(self, speed_raw: int) -> None:
+        """Update speed, belt state and the telemetry waiters."""
+        self._status.speed = speed_raw / 100.0
+        self._treadmill_data_seq += 1
+        if self._status.speed > 0:
+            self._last_moving_seq = self._treadmill_data_seq
+        self._treadmill_data_event.set()
+        # Belt state derivation:
+        #   speed > 0           -> ACTIVE
+        #   speed = 0 + paused  -> PAUSED (session alive, awaiting resume)
+        #   speed = 0 + ~paused -> STOPPED (session ended or never started)
+        #
+        # `_paused` is set/cleared exclusively by `_on_machine_status` in
+        # response to FM Status events — NOT here. The previous version
+        # cleared it on every speed > 0 frame, which raced with the
+        # deceleration window after PAUSE: the FM Status PAUSE event
+        # would set _paused = True at speed ≈ 2.5, then every Treadmill
+        # Data frame during the 5-10 s decel cleared it again, leaving
+        # _paused = False by the time speed reached 0 and belt_state
+        # mis-reporting STOPPED instead of PAUSED.
+        if speed_raw == 0:
+            self._stopping = False
+        if speed_raw > 0:
+            self._status.belt_state = BeltState.ACTIVE
+        elif self._paused:
+            self._status.belt_state = BeltState.PAUSED
+        else:
+            self._status.belt_state = BeltState.STOPPED
 
     def _detect_pause_on_connect(self, speed_raw: int, flags: int) -> None:
         """Recognise a paused session on the first frame after connecting.
