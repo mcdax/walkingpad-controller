@@ -236,7 +236,7 @@ class TreadmillDataFlags:
 
     Per the Bluetooth FTMS specification, the flags field is a 16-bit value.
     If a bit is SET, the corresponding optional field is PRESENT in the data.
-    Instantaneous Speed is always present (mandatory field).
+    Bit 0 (More Data) is inverted: Instantaneous Speed is present when it is 0.
 
     Bit 13 (0x2000) is a KingSmith-specific extension that carries 3 extra
     bytes: a uint16 LE step count + 1 zero byte. The step counter is
