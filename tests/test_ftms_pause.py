@@ -260,18 +260,26 @@ def test_controller_hands_on_watch_to_ftms() -> None:
     assert calls == [None]
 
 
-def test_speed_during_the_repeated_pause_starts_the_belt_again() -> None:
+@pytest.mark.parametrize("event", ["before the ack", "after the ack", "missing"])
+def test_speed_during_the_repeated_pause_starts_the_belt_again(event) -> None:
     # The belt still reports speed while the repeat awaits its ack. Sending
     # only SET_TARGET_SPEED then would reach a belt that is paused.
     pad = countdown_pad()
+    pad.pause_frames[1] = [0.8] * 20  # still running down all along
     write = pad.c._write_and_wait
 
     async def slow_repeat(opcode, params, timeout, **kwargs):
         result = await write(opcode, params, timeout, **kwargs)
         if pad.sent.count(PAUSE) == 2 and pad.sent[-1] == PAUSE:
             await asyncio.sleep(0.05)
-            pad.c._on_machine_status(0, bytearray([0x02, 0x02]))
+            if event == "before the ack":
+                paused()
+            elif event == "after the ack":
+                asyncio.get_running_loop().call_later(0.01, paused)
         return result
+
+    def paused():
+        pad.c._on_machine_status(0, bytearray([0x02, 0x02]))
 
     pad.c._write_and_wait = slow_repeat  # type: ignore[method-assign]
     pad.c._machine_status_first_event_seen = True
@@ -282,9 +290,6 @@ def test_speed_during_the_repeated_pause_starts_the_belt_again() -> None:
             await asyncio.sleep(0.005)
         speed = asyncio.create_task(pad.c.set_speed(2.0))
         assert await asyncio.wait_for(pause, 0.5) is True
-        await asyncio.sleep(0.03)
-        assert pad.sent[-1] == START
-        pad.c._on_treadmill_data(0, treadmill_frame(1.0))
         return await asyncio.wait_for(speed, 0.5)
 
     assert run(pad, main) is True

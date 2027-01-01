@@ -226,6 +226,10 @@ class FTMSController:
         # a frame reports 0 km/h. START and SET_TARGET_SPEED sent during that
         # run-down are lost (the KS-HD-Z1D keeps stopping), so start() waits.
         self._stopping: bool = False
+        # True from an acknowledged PAUSE while the belt still moves until a
+        # frame reports 0 km/h or the belt is started again. The PAUSE event
+        # that sets `_paused` may come after the ack, or never.
+        self._pausing: bool = False
 
         # Serialises multi-step operations (start / stop / set speed /
         # inclination / reset) so e.g. a SET_TARGET_SPEED can't land between
@@ -484,6 +488,7 @@ class FTMSController:
             self._supplement_reply.cancel()
         self._paused = False
         self._stopping = False
+        self._pausing = False
         # Re-arm the replay check so the next connection's stale 2ADA
         # replay is also dropped.
         self._machine_status_first_event_seen = False
@@ -876,6 +881,7 @@ class FTMSController:
         # mis-reporting STOPPED instead of PAUSED.
         if speed_raw == 0:
             self._stopping = False
+            self._pausing = False
         if speed_raw > 0:
             self._status.belt_state = BeltState.ACTIVE
         elif self._paused:
@@ -1084,6 +1090,7 @@ class FTMSController:
         elif opcode == FitnessMachineStatusOpcode.STARTED_OR_RESUMED:
             _LOGGER.info("FTMS: Treadmill started/resumed by user")
             self._stopping = False
+            self._pausing = False
             # Treadmill Data never clears `_paused`; only FM Status events
             # (and a disconnect) do.
             self._paused = False
@@ -1548,6 +1555,7 @@ class FTMSController:
             return False
 
         if accepted:
+            self._pausing = False
             _LOGGER.info("FTMS: START_OR_RESUME accepted (%s)", kind)
             belt_running = await self._wait_for_belt_moving(
                 seq, timeout=_START_MOTION_TIMEOUT, pause_seq=pause_seq
@@ -1580,7 +1588,7 @@ class FTMSController:
         # A decelerating belt after PAUSE still reports speed > 0.
         if (
             outcome is _Standstill.STILL_MOVING
-            and not self._paused
+            and not (self._paused or self._pausing)
             and self._pause_seq == pause_seq
         ):
             _LOGGER.info(
@@ -1766,6 +1774,7 @@ class FTMSController:
         Treadmill Data received after the PAUSE. Only an unlocked device,
         which is silent at standstill, is judged without it.
         """
+        at_rest = self._status.speed == 0
         seq = self._treadmill_data_seq
         result = await self._write_control_point_result(
             FTMSOpcode.STOP_OR_PAUSE,
@@ -1776,6 +1785,24 @@ class FTMSController:
                 "FTMS: PAUSE not acknowledged (%s); checking telemetry before STOP",
                 result.value,
             )
+        if at_rest and result is _CPResult.REJECTED and not self._supplement_unlocked:
+            # The countdown may have ended just as the pad rejected the PAUSE.
+            # Then the next frame already reports motion: pause once more.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self._standstill_timeout
+            while (
+                self.connected
+                and self._treadmill_data_seq == seq
+                and (remaining := deadline - loop.time()) > 0
+            ):
+                await self._wait_for_next_frame(remaining)
+            if self._treadmill_data_seq > seq and self._status.speed > 0:
+                _LOGGER.info("FTMS: belt moving after PAUSE was rejected; repeating it")
+                seq = self._treadmill_data_seq
+                result = await self._write_control_point_result(
+                    FTMSOpcode.STOP_OR_PAUSE,
+                    bytes([FTMSStopPauseParam.PAUSE]),
+                )
         if self._supplement_unlocked:
             # An unlocked pad sends no Treadmill Data at standstill, so a
             # fresh 0 km/h frame may never come.
@@ -1938,6 +1965,7 @@ class FTMSController:
                 halt_seq=halt_seq if attempt > 1 else None,
             )
             if result is _CPResult.ACK:
+                self._pausing = self._status.speed > 0
                 return True
             if result is _CPResult.TIMEOUT:
                 # Pre-amble firmware often applies commands without any ack.
@@ -2146,8 +2174,8 @@ class FTMSController:
             if self._pause_seq != halt_seq:
                 _LOGGER.info("FTMS: Halt requested; speed change abandoned")
                 return False
-            running = (
-                self._status.speed > 0 and not self._paused and not self._stopping
+            running = self._status.speed > 0 and not (
+                self._paused or self._pausing or self._stopping
             )
             if not running:
                 _LOGGER.info(

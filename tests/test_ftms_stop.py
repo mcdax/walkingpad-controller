@@ -544,3 +544,12 @@ def test_backend_set_speed_zero_pauses_and_never_starts() -> None:
     pad.on_pause = []
     asyncio.run(pad.c.set_speed(0))
     assert pad.sent == [PAUSE]
+
+
+def test_stop_repeats_a_pause_rejected_as_the_countdown_ended() -> None:
+    # No 0 km/h frame between the rejection and the first moving one.
+    pad = Pad(pause_before_stop=True, speed=0.0)
+    pad.results[PAUSE] = [False, True]
+    pad.pause_frames = [[1.0, 1.0], [0.5, 0.0]]
+    assert asyncio.run(pad.c.stop()) is True
+    assert pad.sent == [PAUSE, PAUSE, STOP]
