@@ -1551,7 +1551,7 @@ class FTMSController:
         self._note_run()
         halt_seq = self._pause_seq
         async with self._op_lock:
-            await self._wait_for_pending_write()
+            await self.wait_for_pending_pause()
             return await self._start_locked(halt_seq)
 
     async def _start_locked(self, pause_seq: int) -> bool:
@@ -1984,12 +1984,14 @@ class FTMSController:
         self._pausing_assumed = assumed
         self._pausing_until = time.monotonic() + self._standstill_timeout
 
-    async def _wait_for_pending_write(self) -> None:
+    async def wait_for_pending_pause(self) -> None:
         """Let a PAUSE that is being written (or awaiting its ack) finish.
 
         pause() doesn't take `_op_lock`, so its repeat may be on its way when
         a start or speed change comes in. Until it is answered the belt still
-        looks as if it were running.
+        looks as if it were running. start() and set_speed() wait for it
+        themselves; a caller that may drop its command should wait first and
+        decide then.
         """
         async with self._cp_lock:
             pass
@@ -2012,7 +2014,7 @@ class FTMSController:
             on_watch: Called once when that watch begins. Until then the
                 PAUSE may still be on its way; from then on other commands may
                 be sent. A caller that serialises its commands can let the next
-                one through. The watch ends once a start() or speed change is
+                one through (see `wait_for_pending_pause`). The watch ends once a start() or speed change is
                 requested, or the pad has confirmed a newer pause() or stop().
 
         Returns:
@@ -2255,7 +2257,7 @@ class FTMSController:
         self._note_run()
         halt_seq = self._pause_seq
         async with self._op_lock:
-            await self._wait_for_pending_write()
+            await self.wait_for_pending_pause()
             if self._pause_seq != halt_seq:
                 _LOGGER.info("FTMS: Halt requested; speed change abandoned")
                 return False

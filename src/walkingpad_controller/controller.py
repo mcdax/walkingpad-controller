@@ -723,6 +723,16 @@ class WalkingPadController:
         _LOGGER.warning("No protocol backend available")
         return False
 
+    async def wait_for_pending_pause(self) -> None:
+        """Wait until a PAUSE that is just being sent has been answered.
+
+        For callers that use ``on_watch`` and drop a start or speed change if
+        a newer halt was requested: wait here, then decide. FTMS only; returns
+        at once otherwise.
+        """
+        if self._ftms:
+            await self._ftms.wait_for_pending_pause()
+
     async def set_speed(self, speed_kmh: float) -> bool:
         """Set the treadmill speed.
 

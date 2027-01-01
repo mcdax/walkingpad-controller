@@ -493,3 +493,25 @@ def test_speed_after_a_pause_sent_before_the_first_moving_frame(wait, sent) -> N
 
     assert asyncio.run(main()) is True
     assert [w[0] for w in writes] == sent
+
+
+def test_wait_for_pending_pause_waits_for_the_answer_only() -> None:
+    c = FTMSController()
+    controller = WalkingPadController.__new__(WalkingPadController)
+    controller._ftms = c
+    _answering_link(c, lambda data: [(0.02, _cp(data[0], 0x04))])
+    c._countdown_grace = 0.1
+
+    async def main():
+        pause = asyncio.create_task(c.pause())
+        await asyncio.sleep(0.005)
+        waiting = asyncio.create_task(controller.wait_for_pending_pause())
+        await asyncio.sleep(0.005)
+        assert not waiting.done()
+        await asyncio.wait_for(waiting, 0.05)
+        assert not pause.done()  # still watching
+        await controller.wait_for_pending_pause()  # nothing pending
+        assert not pause.done()
+        await pause
+
+    asyncio.run(main())
