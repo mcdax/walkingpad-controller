@@ -553,3 +553,16 @@ def test_stop_repeats_a_pause_rejected_as_the_countdown_ended() -> None:
     pad.pause_frames = [[1.0, 1.0], [0.5, 0.0]]
     assert asyncio.run(pad.c.stop()) is True
     assert pad.sent == [PAUSE, PAUSE, STOP]
+
+
+def test_stop_without_telemetry_waits_for_the_standstill_timeout_once() -> None:
+    pad = Pad(pause_before_stop=True, speed=0.0)
+    pad.results[PAUSE] = [False]
+    pad.on_pause = []
+    pad.c._standstill_timeout = 0.2
+
+    async def main():
+        return await asyncio.wait_for(pad.c.stop(), 0.3)
+
+    assert asyncio.run(main()) is False
+    assert pad.sent == [PAUSE]

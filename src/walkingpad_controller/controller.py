@@ -702,8 +702,8 @@ class WalkingPadController:
         Args:
             on_watch: FTMS only. Called once if the device rejected the PAUSE
                 and this now only watches for the belt to move (up to 8 s, see
-                `FTMSController.pause`). From then on a newer start, speed
-                change or halt may be sent and takes over.
+                `FTMSController.pause`). From then on other commands may be
+                sent.
 
         Returns:
             True if the command was sent successfully.

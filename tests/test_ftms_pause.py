@@ -97,8 +97,10 @@ def test_unanswered_pause_is_not_repeated(preamble) -> None:
     pad = Pad(pause_before_stop=False)
     pad.c._capabilities.has_vendor_preamble = preamble
     pad.results[PAUSE] = [_CPResult.TIMEOUT]  # type: ignore[list-item]
+    pad.on_pause = []  # the belt keeps running
     assert run(pad, pad.c.pause) is preamble
     assert pad.sent == [PAUSE]
+    assert pad.c._pausing is False  # so a speed change needs no START
 
 
 def test_second_rejection_gives_up(caplog) -> None:
@@ -146,9 +148,9 @@ def test_newer_start_or_speed_is_not_paused(command) -> None:
     assert pad.sent.count(PAUSE) == 1
 
 
-def test_newer_stop_takes_over() -> None:
+def test_newer_stop_and_the_pause_both_halt_the_belt() -> None:
     pad = Pad(pause_before_stop=True, speed=0.0)
-    pad.results[PAUSE] = [False, False, True]
+    pad.results[PAUSE] = [False, False, True, False]
     pad.results[STOP] = [False, True]
     pad.pause_frames = [[], [0.0], [0.5, 0.0]]
     pad.stop_frames = [[1.0, 1.0]]
@@ -159,8 +161,56 @@ def test_newer_stop_takes_over() -> None:
         stop = asyncio.create_task(pad.c.stop())
         return await pause, await stop
 
-    assert run(pad, main) == (False, True)
-    assert pad.sent == [PAUSE, PAUSE, STOP, PAUSE, STOP]
+    assert run(pad, main) == (True, True)
+    assert pad.sent == [PAUSE, PAUSE, STOP, PAUSE, PAUSE, STOP]
+
+
+@pytest.mark.parametrize("newer", ["pause", "stop"])
+@pytest.mark.parametrize(
+    "failure", [_CPResult.NOT_SENT, _CPResult.TIMEOUT, _CPResult.REJECTED, "cancelled"]
+)
+def test_failed_newer_halt_does_not_end_the_watch(newer, failure) -> None:
+    # Nobody would halt the belt at the end of the countdown otherwise.
+    pad = Pad(pause_before_stop=False, speed=0.0)
+    pad.on_pause = []
+    result = _CPResult.REJECTED if failure == "cancelled" else failure
+    pad.results[PAUSE] = [False, True] if newer == "stop" else [False, result, True]
+    pad.results[STOP] = [result]
+    pad.c._session_end_grace = 0.01
+
+    async def main():
+        pause = asyncio.create_task(pad.c.pause())
+        await asyncio.sleep(0.01)
+        other = asyncio.create_task(getattr(pad.c, newer)())
+        await asyncio.sleep(0.02)
+        if failure == "cancelled":
+            other.cancel()
+        await asyncio.sleep(0)
+        assert not pause.done()
+        pad.c._on_treadmill_data(0, treadmill_frame(1.0))
+        halted = await asyncio.wait_for(pause, 0.1)
+        await asyncio.wait([other], timeout=0.1)
+        return halted
+
+    assert run(pad, main) is True
+    # Exactly one repeat, also with two pauses watching.
+    assert pad.sent == [PAUSE, PAUSE if newer == "pause" else STOP, PAUSE]
+
+
+@pytest.mark.parametrize("newer", ["pause", "stop"])
+def test_successful_newer_halt_ends_the_watch(newer) -> None:
+    pad = Pad(pause_before_stop=False, speed=0.0)
+    pad.on_pause = []
+    pad.results[PAUSE] = [False, True]
+
+    async def main():
+        pause = asyncio.create_task(pad.c.pause())
+        await asyncio.sleep(0.01)
+        assert await getattr(pad.c, newer)() is True
+        return await asyncio.wait_for(pause, 0.1)
+
+    assert run(pad, main) is True
+    assert len(pad.sent) == 2
 
 
 def test_pause_during_a_running_stop_still_ends_at_rest() -> None:
