@@ -1502,6 +1502,7 @@ class FTMSController:
         self._note_run()
         halt_seq = self._pause_seq
         async with self._op_lock:
+            await self._wait_for_pending_write()
             return await self._start_locked(halt_seq)
 
     async def _start_locked(self, pause_seq: int) -> bool:
@@ -1889,6 +1890,16 @@ class FTMSController:
         self._run_seq += 1
         self._treadmill_data_event.set()
 
+    async def _wait_for_pending_write(self) -> None:
+        """Let a PAUSE that is being written (or awaiting its ack) finish.
+
+        pause() doesn't take `_op_lock`, so its repeat may be on its way when
+        a start or speed change comes in. Until it is answered the belt still
+        looks as if it were running.
+        """
+        async with self._cp_lock:
+            pass
+
     async def pause(self, on_watch: Callable[[], None] | None = None) -> bool:
         """Pause the treadmill.
 
@@ -2131,6 +2142,7 @@ class FTMSController:
         self._note_run()
         halt_seq = self._pause_seq
         async with self._op_lock:
+            await self._wait_for_pending_write()
             if self._pause_seq != halt_seq:
                 _LOGGER.info("FTMS: Halt requested; speed change abandoned")
                 return False
