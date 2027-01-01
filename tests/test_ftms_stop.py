@@ -50,6 +50,7 @@ class Pad:
         self.c._standstill_timeout = 0.3
         self.c._countdown_grace = 0.3
         self.c._start_rejected_grace = 0.3
+        self.c._silence_grace = 0.1
         self.sent: list[tuple[int, bytes]] = []
         # speed in _status at the moment each command was written, and how
         # many frames had been delivered since the last PAUSE
@@ -295,6 +296,78 @@ def test_dropped_stop_indication_but_session_end_event_counts() -> None:
     pad.session_end_on_stop = True
     assert pad.stop() is True
     assert pad.sent == [PAUSE, STOP]
+
+
+# --- unlocked pads are silent at standstill (KS-AP-ZF3) --------------------
+
+
+def unlocked_pad(speed: float = 0.0) -> Pad:
+    pad = Pad(pause_before_stop=True, speed=speed)
+    pad.c._supplement_unlocked = True
+    return pad
+
+
+def test_unlocked_pause_then_stop_ends_the_session() -> None:
+    # Already paused: PAUSE is acked, but no frame follows at standstill.
+    pad = unlocked_pad()
+    pad.c._paused = True
+    pad.c._status.belt_state = BeltState.PAUSED
+    pad.on_pause = []
+    assert pad.stop() is True
+    assert pad.sent == [PAUSE, STOP]
+    assert pad.c.status.belt_state is BeltState.STOPPED
+
+
+def test_unlocked_unanswered_pause_and_silence_still_sends_stop() -> None:
+    pad = unlocked_pad()
+    pad.on_pause = []
+    pad.results[PAUSE] = [_CPResult.TIMEOUT]  # type: ignore[list-item]
+    assert pad.stop() is True
+    assert pad.sent == [PAUSE, STOP]
+
+
+def test_unlocked_stop_during_countdown_halts_the_belt_once_it_moves() -> None:
+    # Silent countdown: PAUSE and STOP are rejected, then the belt starts.
+    pad = unlocked_pad()
+    pad.results[PAUSE] = [False, True]
+    pad.results[STOP] = [False, True]
+    pad.pause_frames = [[], [0.5, 0.0]]
+    pad.stop_frames = [[1.0, 1.0]]
+    assert pad.stop() is True
+    assert pad.sent == [PAUSE, STOP, PAUSE, STOP]
+    assert pad.speed_at_send[2] == 1.0
+    assert pad.speed_at_send[3] == 0.0
+
+
+def test_unlocked_moving_belt_still_needs_a_zero_frame() -> None:
+    # Frames arrive, so silence doesn't count: wait for 0 km/h as before.
+    pad = unlocked_pad(speed=3.0)
+    pad.on_pause = [3.0] * 8 + [0.0]  # well past the silence grace
+    assert pad.stop() is True
+    assert pad.sent == [PAUSE, STOP]
+    assert pad.frames_since_pause_at_send[1] == 9
+
+
+def test_unlocked_belt_that_keeps_moving_gets_no_stop() -> None:
+    pad = unlocked_pad(speed=3.0)
+    pad.on_pause = [3.0] * 30
+    assert pad.stop() is False
+    assert STOP not in pad.sent
+
+
+def test_unlocked_disconnect_while_silent_is_not_standstill(caplog) -> None:
+    pad = unlocked_pad()
+    pad.on_pause = []
+
+    async def run() -> bool:
+        task = asyncio.create_task(pad.c.stop())
+        await asyncio.sleep(0.03)
+        pad.drop_link()
+        return await task
+
+    with caplog.at_level(logging.WARNING):
+        assert asyncio.run(run()) is False
+    assert STOP not in pad.sent
 
 
 # --- serialisation ---------------------------------------------------------

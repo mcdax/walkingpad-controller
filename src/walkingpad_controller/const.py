@@ -10,6 +10,7 @@ FTMS_SERVICE_UUID = "00001826-0000-1000-8000-00805f9b34fb"
 
 # FTMS Characteristics
 FTMS_FEATURE_UUID = "00002acc-0000-1000-8000-00805f9b34fb"
+DEVICE_NAME_UUID = "00002a00-0000-1000-8000-00805f9b34fb"
 SOFTWARE_REVISION_UUID = "00002a28-0000-1000-8000-00805f9b34fb"
 TREADMILL_DATA_UUID = "00002acd-0000-1000-8000-00805f9b34fb"
 TRAINING_STATUS_UUID = "00002ad3-0000-1000-8000-00805f9b34fb"
@@ -284,7 +285,9 @@ FTMS_PAUSE_BEFORE_STOP_PREFIXES = ("KS-AP-",)
 
 # FTMS devices whose buzzer can be switched over the supplement channel.
 # Unlocking that channel stops the idle Treadmill Data, which the R3
-# (KS-AP-*) stop sequence relies on, so the R3 is left out.
+# (KS-AP-*) stop sequence prefers to rely on, so the R3 is left out. (A pad
+# that refuses control is unlocked anyway; stop() then also accepts silence
+# as standstill.)
 #
 # Verified: KS-HD-Z1D (firmware V0.0.6).
 FTMS_SOUND_PREFIXES = ("KS-HD-",)
