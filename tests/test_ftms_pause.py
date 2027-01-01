@@ -16,6 +16,7 @@ from walkingpad_controller import FTMSController, WalkingPadController
 from walkingpad_controller.const import BeltState, FTMSOpcode
 from walkingpad_controller.ftms import _CPResult
 
+from test_ftms_followups import _answering_link
 from test_ftms_stop import FRAME_GAP, PAUSE, STOP, Pad, treadmill_frame
 
 START = (FTMSOpcode.START_OR_RESUME, b"")
@@ -173,10 +174,21 @@ def test_failed_newer_halt_does_not_end_the_watch(newer, failure) -> None:
     # Nobody would halt the belt at the end of the countdown otherwise.
     pad = Pad(pause_before_stop=False, speed=0.0)
     pad.on_pause = []
-    result = _CPResult.REJECTED if failure == "cancelled" else failure
+    result = None if failure == "cancelled" else failure
     pad.results[PAUSE] = [False, True] if newer == "stop" else [False, result, True]
     pad.results[STOP] = [result]
     pad.c._session_end_grace = 0.01
+    # A missing ack counts as success here, but doesn't prove a halt.
+    pad.c._capabilities.has_vendor_preamble = failure is _CPResult.TIMEOUT
+    write = pad.c._write_and_wait
+
+    async def never_answered(opcode, params, timeout, **kwargs):
+        answer = await write(opcode, params, timeout, **kwargs)
+        if failure == "cancelled" and len(pad.sent) == 2:
+            await asyncio.Event().wait()
+        return answer
+
+    pad.c._write_and_wait = never_answered  # type: ignore[method-assign]
 
     async def main():
         pause = asyncio.create_task(pad.c.pause())
@@ -185,7 +197,8 @@ def test_failed_newer_halt_does_not_end_the_watch(newer, failure) -> None:
         await asyncio.sleep(0.02)
         if failure == "cancelled":
             other.cancel()
-        await asyncio.sleep(0)
+            with pytest.raises(asyncio.CancelledError):
+                await other
         assert not pause.done()
         pad.c._on_treadmill_data(0, treadmill_frame(1.0))
         halted = await asyncio.wait_for(pause, 0.1)
@@ -349,3 +362,34 @@ def test_speed_during_the_repeated_pause_starts_the_belt_again(event) -> None:
         FTMSOpcode.START_OR_RESUME,
         FTMSOpcode.SET_TARGET_SPEED,
     ]
+
+
+@pytest.mark.parametrize("late", ["ack", "rejection"])
+def test_speed_after_a_cancelled_pause_on_a_moving_belt(late) -> None:
+    c = FTMSController()
+    code = 0x01 if late == "ack" else 0x04
+    writes = _answering_link(
+        c,
+        lambda data: [(0.03, bytes([0x80, data[0], code if data[0] == 0x08 else 0x01]))],
+    )
+    c._status.speed = 2.0
+
+    async def main():
+        pause = asyncio.create_task(c.pause())
+        await asyncio.sleep(0.01)  # the PAUSE is out, its answer isn't here yet
+        pause.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pause
+        if late == "rejection":
+            await asyncio.sleep(0.04)
+        speed = asyncio.create_task(c.set_speed(3.0))
+        await asyncio.sleep(0.05)
+        c._on_treadmill_data(0, treadmill_frame(1.0))
+        return await asyncio.wait_for(speed, 0.5)
+
+    assert asyncio.run(main()) is True
+    opcodes = [w[0] for w in writes]
+    if late == "ack":  # the belt runs down: only a START gets it going again
+        assert opcodes == [0x08, 0x07, 0x02]
+    else:
+        assert opcodes == [0x08, 0x02]

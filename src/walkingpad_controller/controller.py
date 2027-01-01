@@ -706,7 +706,8 @@ class WalkingPadController:
                 sent.
 
         Returns:
-            True if the command was sent successfully.
+            True if the belt is paused or halting. See `FTMSController.pause`
+            for the details on FTMS devices.
         """
         if self._ftms:
             return await self._ftms.pause(on_watch)

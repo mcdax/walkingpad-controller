@@ -264,8 +264,9 @@ class FTMSController:
         # Bumped by start(), set_speed() and set_target_speed(), so a pause()
         # still watching for the belt doesn't halt a start requested after it.
         self._run_seq = 0
-        # Bumped by every halt that took effect. That ends the watch too; a
-        # newer pause() or stop() that failed or was cancelled doesn't.
+        # Bumped by every halt the pad confirmed. That ends the watch too; a
+        # newer pause() or stop() that failed, got no answer or was cancelled
+        # doesn't.
         self._halted_seq = 0
         # How long stop() waits for the belt to come to rest after PAUSE.
         self._standstill_timeout = 15.0
@@ -1143,6 +1144,15 @@ class FTMSController:
         """
         _LOGGER.debug("FTMS: Control Point response: %s", data.hex())
         if (
+            self._cp_pending_opcode != FTMSOpcode.STOP_OR_PAUSE
+            and len(data) >= 3
+            and data[0] == FTMSOpcode.RESPONSE_CODE
+            and data[1] == FTMSOpcode.STOP_OR_PAUSE
+            and data[2] != FTMSResultCode.SUCCESS
+        ):
+            # Late answer to a cancelled PAUSE: the belt keeps running.
+            self._pausing = False
+        if (
             self._cp_pending_opcode is not None
             and len(data) >= 2
             and data[0] == FTMSOpcode.RESPONSE_CODE
@@ -1218,6 +1228,16 @@ class FTMSController:
                 return await self._write_and_wait(
                     opcode, params, timeout, halt_seq=halt_seq
                 )
+            except asyncio.CancelledError:
+                if (
+                    self._cp_pending_opcode == FTMSOpcode.STOP_OR_PAUSE
+                    and params == bytes([FTMSStopPauseParam.PAUSE])
+                    and self._status.speed > 0
+                ):
+                    # The PAUSE is out, so expect the belt to run down. A late
+                    # rejection corrects this.
+                    self._pausing = True
+                raise
             finally:
                 # Always clear the expectation, also on error or cancellation.
                 self._status_ack_expected_opcode = None
@@ -1710,7 +1730,6 @@ class FTMSController:
         """
         if not await self._send_stop_command():
             return False
-        self._note_halted(paused=False)
         # The belt runs down now; START/SET_TARGET_SPEED would be lost until
         # it stops. Don't rely on the FM Status event alone (it may be late,
         # missing or a RESET instead of 02 01).
@@ -1750,6 +1769,7 @@ class FTMSController:
             bytes([FTMSStopPauseParam.STOP]),
         )
         if result is _CPResult.ACK:
+            self._note_halted(paused=False)
             return True
         if (
             result is _CPResult.TIMEOUT
@@ -1765,6 +1785,7 @@ class FTMSController:
                 "FTMS: STOP not acknowledged on the Control Point, but FM "
                 "Status reported the session ended"
             )
+            self._note_halted(paused=False)
             return True
         # Pre-amble firmware often applies commands without any ack.
         return (
@@ -1933,7 +1954,7 @@ class FTMSController:
         self._treadmill_data_event.set()
 
     def _note_halted(self, *, paused: bool) -> None:
-        """A halt took effect, so a pause() still watching is done.
+        """The pad confirmed a halt, so a pause() still watching is done.
 
         ``paused``: it was an acknowledged PAUSE, so the belt runs down now.
         """
@@ -1971,13 +1992,14 @@ class FTMSController:
                 PAUSE may still be on its way; from then on other commands may
                 be sent. A caller that serialises its commands can let the next
                 one through. The watch ends once a start() or speed change is
-                requested, or a newer pause() or stop() has taken effect.
+                requested, or the pad has confirmed a newer pause() or stop().
 
         Returns:
             True if PAUSE was acknowledged, or the pad rejected it, stayed
-            at rest and is known to be paused, or a newer pause() or stop()
-            halted the belt. False otherwise, also when a newer start() or
-            speed change took over.
+            at rest and is known to be paused, or the pad confirmed a newer
+            pause() or stop(). On the vendor pre-amble path a missing ack
+            counts as success too. False otherwise, also when a newer
+            start() or speed change took over.
         """
         self._note_halt()
         run_seq = self._run_seq
@@ -1995,12 +2017,12 @@ class FTMSController:
                 bytes([FTMSStopPauseParam.PAUSE]),
                 wanted=wanted if attempt > 1 else None,
             )
-            if result is _CPResult.ACK or (
-                # Pre-amble firmware often applies commands without any ack.
-                result is _CPResult.TIMEOUT and self._capabilities.has_vendor_preamble
-            ):
-                # Without an ack the belt may also just keep running.
-                self._note_halted(paused=result is _CPResult.ACK)
+            if result is _CPResult.ACK:
+                self._note_halted(paused=True)
+                return True
+            if result is _CPResult.TIMEOUT and self._capabilities.has_vendor_preamble:
+                # This firmware often applies commands without any ack. That
+                # is no proof, so another pause() still watching goes on.
                 return True
             if attempt > 1 and not wanted():
                 return self._superseded(run_seq)
