@@ -364,32 +364,100 @@ def test_speed_during_the_repeated_pause_starts_the_belt_again(event) -> None:
     ]
 
 
-@pytest.mark.parametrize("late", ["ack", "rejection"])
-def test_speed_after_a_cancelled_pause_on_a_moving_belt(late) -> None:
+def _cp(opcode: int, result: int) -> bytearray:
+    return bytearray([0x80, opcode, result])
+
+
+@pytest.mark.parametrize(
+    ("answer", "opcodes"),
+    [
+        # The belt runs down: only a START gets it going again.
+        ("late ack", [0x08, 0x07, 0x02]),
+        ("late rejection", [0x08, 0x02]),
+        ("rejected just before the cancellation", [0x08, 0x02]),
+        # The belt already runs down from the first one.
+        ("late rejection of a second pause", [0x08, 0x08, 0x07, 0x02]),
+    ],
+)
+def test_speed_after_a_cancelled_pause_on_a_moving_belt(answer, opcodes) -> None:
     c = FTMSController()
-    code = 0x01 if late == "ack" else 0x04
+    answers = {0x07: 0x01, 0x02: 0x01}
     writes = _answering_link(
         c,
-        lambda data: [(0.03, bytes([0x80, data[0], code if data[0] == 0x08 else 0x01]))],
+        lambda data: [(0.005, _cp(data[0], answers[data[0]]))] if data[0] in answers else [],
     )
     c._status.speed = 2.0
 
     async def main():
+        if "second" in answer:
+            first = asyncio.create_task(c.pause())
+            await asyncio.sleep(0.01)
+            c._on_control_point_response(0, _cp(0x08, 0x01))
+            assert await first is True
         pause = asyncio.create_task(c.pause())
         await asyncio.sleep(0.01)  # the PAUSE is out, its answer isn't here yet
+        if "just before" in answer:
+            c._on_control_point_response(0, _cp(0x08, 0x04))
         pause.cancel()
         with pytest.raises(asyncio.CancelledError):
             await pause
-        if late == "rejection":
-            await asyncio.sleep(0.04)
+        if answer.startswith("late"):
+            code = 0x01 if answer == "late ack" else 0x04
+            c._on_control_point_response(0, _cp(0x08, code))
         speed = asyncio.create_task(c.set_speed(3.0))
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.03)
         c._on_treadmill_data(0, treadmill_frame(1.0))
         return await asyncio.wait_for(speed, 0.5)
 
     assert asyncio.run(main()) is True
-    opcodes = [w[0] for w in writes]
-    if late == "ack":  # the belt runs down: only a START gets it going again
-        assert opcodes == [0x08, 0x07, 0x02]
-    else:
-        assert opcodes == [0x08, 0x02]
+    assert [w[0] for w in writes] == opcodes
+
+
+def test_ack_of_an_earlier_pause_does_not_end_the_watch() -> None:
+    # The belt halted, the remote started a new countdown, and only then the
+    # first PAUSE is acknowledged and the second one rejected.
+    c = FTMSController()
+    codes = [0x01, 0x04, 0x01]
+    writes = _answering_link(c, lambda data: [(0.02, _cp(data[0], codes.pop(0)))])
+
+    async def main():
+        pauses = [asyncio.create_task(c.pause()) for _ in range(2)]
+        await asyncio.sleep(0.06)
+        assert pauses[0].done() and not pauses[1].done()
+        c._on_treadmill_data(0, treadmill_frame(1.0))
+        return await asyncio.wait_for(asyncio.gather(*pauses), 0.5)
+
+    assert asyncio.run(main()) == [True, True]
+    assert writes == [b"\x08\x02"] * 3
+
+
+def test_start_during_the_preamble_of_the_repeat_drops_it() -> None:
+    c = FTMSController()
+    writes = _answering_link(
+        c, lambda data: [(0.005, _cp(data[0], 0x04 if data[0] == 0x08 else 0x01))]
+    )
+    c._capabilities.has_vendor_preamble = True
+    preambles: list[asyncio.Event] = []
+
+    async def preamble(client):
+        preambles.append(asyncio.Event())
+        if len(preambles) == 2:
+            await preambles[-1].wait()
+
+    c._write_vendor_preamble = preamble  # type: ignore[method-assign]
+
+    async def main():
+        pause = asyncio.create_task(c.pause())
+        await asyncio.sleep(0.02)
+        c._on_treadmill_data(0, treadmill_frame(1.0))
+        await asyncio.sleep(0.01)
+        assert len(preambles) == 2
+        start = asyncio.create_task(c.start())
+        await asyncio.sleep(0.01)
+        preambles[1].set()
+        await asyncio.sleep(0.02)
+        c._on_treadmill_data(0, treadmill_frame(1.0))
+        return await asyncio.wait_for(asyncio.gather(pause, start), 0.5)
+
+    assert asyncio.run(main()) == [False, True]
+    assert [w[0] for w in writes] == [0x08, 0x07]

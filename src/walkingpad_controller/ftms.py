@@ -230,6 +230,8 @@ class FTMSController:
         # frame reports 0 km/h or the belt is started again. The PAUSE event
         # that sets `_paused` may come after the ack, or never.
         self._pausing: bool = False
+        # `_pausing` is only assumed: the PAUSE was cancelled before its ack.
+        self._pausing_assumed = False
 
         # Serialises multi-step operations (start / stop / set speed /
         # inclination / reset) so e.g. a SET_TARGET_SPEED can't land between
@@ -1150,8 +1152,10 @@ class FTMSController:
             and data[1] == FTMSOpcode.STOP_OR_PAUSE
             and data[2] != FTMSResultCode.SUCCESS
         ):
-            # Late answer to a cancelled PAUSE: the belt keeps running.
-            self._pausing = False
+            # Late answer to a cancelled PAUSE: the belt keeps running, unless
+            # an earlier PAUSE was acknowledged.
+            if self._pausing_assumed:
+                self._pausing = self._pausing_assumed = False
         if (
             self._cp_pending_opcode is not None
             and len(data) >= 2
@@ -1210,12 +1214,7 @@ class FTMSController:
         """
         async with self._cp_lock:
             try:
-                if wanted is not None and not wanted():
-                    return _CPResult.NOT_SENT
-                if halt_seq is not None and self._pause_seq != halt_seq:
-                    _LOGGER.info(
-                        "FTMS: Halt requested; not sending opcode 0x%02x", opcode
-                    )
+                if self._outdated(opcode, halt_seq, wanted):
                     return _CPResult.NOT_SENT
                 if opcode != FTMSOpcode.REQUEST_CONTROL and not self._has_control:
                     await self._request_control_locked()
@@ -1226,23 +1225,40 @@ class FTMSController:
                     # rejected RESET this only costs one extra REQUEST_CONTROL.
                     self._has_control = False
                 return await self._write_and_wait(
-                    opcode, params, timeout, halt_seq=halt_seq
+                    opcode, params, timeout, halt_seq=halt_seq, wanted=wanted
                 )
             except asyncio.CancelledError:
                 if (
                     self._cp_pending_opcode == FTMSOpcode.STOP_OR_PAUSE
                     and params == bytes([FTMSStopPauseParam.PAUSE])
                     and self._status.speed > 0
+                    and not self._pausing
+                    and not (
+                        self._cp_response_event.is_set()
+                        and self._parse_cp_response(opcode) is _CPResult.REJECTED
+                    )
                 ):
                     # The PAUSE is out, so expect the belt to run down. A late
                     # rejection corrects this.
-                    self._pausing = True
+                    self._pausing = self._pausing_assumed = True
                 raise
             finally:
                 # Always clear the expectation, also on error or cancellation.
                 self._status_ack_expected_opcode = None
                 self._status_ack_expected_param = None
                 self._cp_pending_opcode = None
+
+    def _outdated(
+        self,
+        opcode: FTMSOpcode,
+        halt_seq: int | None,
+        wanted: Callable[[], bool] | None,
+    ) -> bool:
+        """Whether a newer request made a command pointless before its write."""
+        if halt_seq is not None and self._pause_seq != halt_seq:
+            _LOGGER.info("FTMS: Halt requested; not sending opcode 0x%02x", opcode)
+            return True
+        return wanted is not None and not wanted()
 
     async def _write_and_wait(
         self,
@@ -1251,6 +1267,7 @@ class FTMSController:
         timeout: float,
         *,
         halt_seq: int | None = None,
+        wanted: Callable[[], bool] | None = None,
     ) -> _CPResult:
         """Body of `_write_control_point_result`; caller holds `_cp_lock`."""
         if not self.connected:
@@ -1259,18 +1276,13 @@ class FTMSController:
         client = self._client
         assert client is not None
 
-        # Re-check the halt here, not only before the lock: a REQUEST_CONTROL
-        # sent just before (and the pre-amble write below) are suspension
-        # points.
-        if halt_seq is not None and self._pause_seq != halt_seq:
-            _LOGGER.info("FTMS: Halt requested; not sending opcode 0x%02x", opcode)
+        # Re-check here, not only before the lock: a REQUEST_CONTROL sent just
+        # before (and the pre-amble write below) are suspension points.
+        if self._outdated(opcode, halt_seq, wanted):
             return _CPResult.NOT_SENT
         if self._capabilities.has_vendor_preamble:
             await self._write_vendor_preamble(client)
-            if halt_seq is not None and self._pause_seq != halt_seq:
-                _LOGGER.info(
-                    "FTMS: Halt requested; not sending opcode 0x%02x", opcode
-                )
+            if self._outdated(opcode, halt_seq, wanted):
                 return _CPResult.NOT_SENT
             if not self.connected:
                 return _CPResult.NOT_SENT
@@ -1961,6 +1973,7 @@ class FTMSController:
         self._halted_seq += 1
         if paused:
             self._pausing = self._status.speed > 0
+            self._pausing_assumed = False
         self._treadmill_data_event.set()
 
     async def _wait_for_pending_write(self) -> None:
@@ -2017,6 +2030,10 @@ class FTMSController:
                 bytes([FTMSStopPauseParam.PAUSE]),
                 wanted=wanted if attempt > 1 else None,
             )
+            if attempt == 1:
+                # Halts confirmed up to here came before this PAUSE. The
+                # rejection may already be about a newer countdown.
+                halted_seq = self._halted_seq
             if result is _CPResult.ACK:
                 self._note_halted(paused=True)
                 return True
