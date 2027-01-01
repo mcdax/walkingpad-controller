@@ -214,3 +214,47 @@ def test_real_answer_in_the_countdown() -> None:
     )
     assert asyncio.run(c.pause()) is True
     assert writes == [b"\x08\x02", b"\x08\x02"]
+
+
+def test_on_watch_is_called_once_the_pause_was_rejected() -> None:
+    pad = countdown_pad()
+    calls: list[list] = []
+    assert run(pad, lambda: pad.c.pause(lambda: calls.append(list(pad.sent)))) is True
+    assert calls == [[PAUSE]]  # after the first PAUSE, before the repeat
+    assert pad.sent == [PAUSE, PAUSE]
+
+
+@pytest.mark.parametrize("result", [_CPResult.ACK, _CPResult.TIMEOUT, _CPResult.NOT_SENT])
+def test_on_watch_is_not_called_without_a_rejection(result) -> None:
+    pad = Pad(pause_before_stop=True)
+    pad.results[PAUSE] = [result]
+    calls: list[None] = []
+    run(pad, lambda: pad.c.pause(lambda: calls.append(None)))
+    assert calls == []
+
+
+def test_start_sent_from_on_watch_takes_over() -> None:
+    # What a caller with its own command lock does: release it in on_watch.
+    pad = Pad(pause_before_stop=True, speed=0.0)
+    pad.on_pause = []
+    pad.results[PAUSE] = [False]
+
+    async def main():
+        released = asyncio.Event()
+        pause = asyncio.create_task(pad.c.pause(released.set))
+        await asyncio.wait_for(released.wait(), 0.1)
+        start = asyncio.create_task(pad.c.start())
+        assert await asyncio.wait_for(pause, 0.1) is False
+        pad.c._on_treadmill_data(0, treadmill_frame(1.0))
+        return await asyncio.wait_for(start, 0.5)
+
+    assert run(pad, main) is True
+    assert pad.sent == [PAUSE, START]
+
+
+def test_controller_hands_on_watch_to_ftms() -> None:
+    controller = WalkingPadController.__new__(WalkingPadController)
+    controller._ftms = countdown_pad().c
+    calls: list[None] = []
+    assert asyncio.run(controller.pause(lambda: calls.append(None))) is True
+    assert calls == [None]

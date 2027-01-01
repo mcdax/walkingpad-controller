@@ -1889,7 +1889,7 @@ class FTMSController:
         self._run_seq += 1
         self._treadmill_data_event.set()
 
-    async def pause(self) -> bool:
+    async def pause(self, on_watch: Callable[[], None] | None = None) -> bool:
         """Pause the treadmill.
 
         Not serialised behind other operations (only behind other Control
@@ -1902,6 +1902,12 @@ class FTMSController:
         soon as it moves. A pad at rest rejects PAUSE too and can't be told
         from one counting down (after a resume by remote it still looks
         paused), so the answer then takes `_countdown_grace` seconds.
+
+        Args:
+            on_watch: Called once when that watch begins. Until then the
+                PAUSE may still be on its way; from then on a newer start(),
+                speed change, pause() or stop() simply takes over. A caller
+                that serialises its commands can let the next one through.
 
         Returns:
             True if PAUSE was acknowledged, or the pad rejected it, stayed
@@ -1929,6 +1935,9 @@ class FTMSController:
                 return False
             if attempt == self._stop_attempts:
                 break
+            if on_watch is not None:
+                on_watch()
+                on_watch = None
             outcome = await self._wait_for_motion(
                 seq, self._countdown_grace, halt_seq, run_seq=run_seq
             )
