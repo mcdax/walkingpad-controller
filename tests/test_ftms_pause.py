@@ -374,6 +374,7 @@ def _cp(opcode: int, result: int) -> bytearray:
         # The belt runs down: only a START gets it going again.
         ("late ack", [0x08, 0x07, 0x02]),
         ("late rejection", [0x08, 0x02]),
+        ("none, and the belt keeps running", [0x08, 0x02]),
         ("rejected just before the cancellation", [0x08, 0x02]),
         # The belt already runs down from the first one.
         ("late rejection of a second pause", [0x08, 0x08, 0x07, 0x02]),
@@ -387,6 +388,7 @@ def test_speed_after_a_cancelled_pause_on_a_moving_belt(answer, opcodes) -> None
         lambda data: [(0.005, _cp(data[0], answers[data[0]]))] if data[0] in answers else [],
     )
     c._status.speed = 2.0
+    c._standstill_timeout = 0.02
 
     async def main():
         if "second" in answer:
@@ -404,6 +406,9 @@ def test_speed_after_a_cancelled_pause_on_a_moving_belt(answer, opcodes) -> None
         if answer.startswith("late"):
             code = 0x01 if answer == "late ack" else 0x04
             c._on_control_point_response(0, _cp(0x08, code))
+        if answer.startswith("none"):
+            await asyncio.sleep(0.03)
+            c._on_treadmill_data(0, treadmill_frame(2.0))
         speed = asyncio.create_task(c.set_speed(3.0))
         await asyncio.sleep(0.03)
         c._on_treadmill_data(0, treadmill_frame(1.0))

@@ -231,7 +231,9 @@ class FTMSController:
         # that sets `_paused` may come after the ack, or never.
         self._pausing: bool = False
         # `_pausing` is only assumed: the PAUSE was cancelled before its ack.
+        # If the belt still moves after this time, the PAUSE was lost.
         self._pausing_assumed = False
+        self._pausing_assumed_until = 0.0
 
         # Serialises multi-step operations (start / stop / set speed /
         # inclination / reset) so e.g. a SET_TARGET_SPEED can't land between
@@ -888,6 +890,8 @@ class FTMSController:
         if speed_raw == 0:
             self._stopping = False
             self._pausing = False
+        elif self._pausing_assumed and time.monotonic() > self._pausing_assumed_until:
+            self._pausing = self._pausing_assumed = False
         if speed_raw > 0:
             self._status.belt_state = BeltState.ACTIVE
         elif self._paused:
@@ -1241,6 +1245,9 @@ class FTMSController:
                     # The PAUSE is out, so expect the belt to run down. A late
                     # rejection corrects this.
                     self._pausing = self._pausing_assumed = True
+                    self._pausing_assumed_until = (
+                        time.monotonic() + self._standstill_timeout
+                    )
                 raise
             finally:
                 # Always clear the expectation, also on error or cancellation.
