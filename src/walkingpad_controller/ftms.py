@@ -38,6 +38,7 @@ from bleak_retry_connector import establish_connection
 from ._callbacks import fire_callbacks
 from . import supplement
 from .const import (
+    DEVICE_NAME_UUID,
     FITNESS_MACHINE_STATUS_UUID,
     FTMS_CONTROL_POINT_UUID,
     FTMS_FEATURE_UUID,
@@ -173,6 +174,7 @@ class FTMSController:
 
         # Supplement channel (see _supplement_request)
         self._ble_name = ""
+        self._supplement_write_response = True
         self._supplement_lock = asyncio.Lock()
         self._supplement_subscribed = False
         self._supplement_unlocked = False
@@ -395,6 +397,8 @@ class FTMSController:
         await self._discover_services()
         await self._relax_connection_interval()
 
+        await self._learn_gatt_name()
+
         # Read device capabilities (Speed Range, FTMS Feature, Software
         # Revision). Bisection in tests/probe_setup_killer.py showed pure
         # GATT reads aren't the destabilising operations; the suspect ones
@@ -418,7 +422,8 @@ class FTMSController:
         # tracks the request even though it doesn't always indicate.
         # Keep this on the connect critical path. `_has_control` is
         # set to True regardless of the response per issue #1.
-        await self._request_control()
+        if not await self._request_control():
+            await self._unlock_and_request_control()
 
         # Sanity check: if the link dropped at any point during setup
         # (Bleak's is_connected goes False, our _connected bit is flipped
@@ -542,6 +547,13 @@ class FTMSController:
             )
             if supplement_service:
                 self._capabilities.has_supplement = True
+                char = supplement_service.get_characteristic(SUPPLEMENT_WRITE_UUID)
+                # Only a characteristic without plain Write gets Write Command.
+                self._supplement_write_response = (
+                    char is None
+                    or "write" in char.properties
+                    or "write-without-response" not in char.properties
+                )
                 _LOGGER.info("FTMS: Supplement service detected")
         except Exception:
             self._capabilities.has_supplement = False
@@ -1403,10 +1415,59 @@ class FTMSController:
             )
         return result
 
+    async def _learn_gatt_name(self) -> None:
+        """Read the Device Name (0x2A00) if no KingSmith name is known.
+
+        Passive scanners and Bluetooth proxies often deliver no advertised
+        name, so the caller's display name is used instead. The unlock key and
+        the PAUSE-before-STOP rule both need the real model name.
+        """
+        if not self._capabilities.has_supplement or self._ble_name.startswith("KS-"):
+            return
+        client = self._client
+        if client is None:
+            return
+        try:
+            raw = await client.read_gatt_char(DEVICE_NAME_UUID)
+        except Exception as err:
+            _LOGGER.debug("FTMS: Could not read the device name: %s", err)
+            return
+        name = bytes(raw).decode("utf-8", "ignore").strip("\x00 ")
+        if not name.startswith("KS-"):
+            return
+        _LOGGER.info("FTMS: Device name read over GATT: %s", name)
+        self._ble_name = name
+        self._capabilities.pause_before_stop = _needs_pause_before_stop(name)
+
+    async def _unlock_and_request_control(self) -> bool:
+        """Unlock the supplement channel, then request control again.
+
+        Some pads (KS-AP-ZF3, firmware V0.0.4) don't answer REQUEST_CONTROL
+        and START and refuse STOP with CONTROL_NOT_PERMITTED until they have
+        seen the unlock frame. Only tried when plain REQUEST_CONTROL failed,
+        because an unlocked pad sends no Treadmill Data at standstill.
+        """
+        if (
+            not self.connected
+            or not self._capabilities.has_supplement
+            or not self._ble_name.startswith("KS-")
+        ):
+            return False
+        async with self._supplement_lock:
+            # The pad may have locked itself again, so always send the frame.
+            self._supplement_unlocked = False
+            try:
+                await self._unlock_supplement()
+            except Exception as err:
+                _LOGGER.warning("FTMS: Could not unlock the device: %s", err)
+                return False
+        _LOGGER.info("FTMS: Device unlocked; requesting control again")
+        return await self._request_control()
+
     async def _ensure_control_requested(self) -> None:
         """Send REQUEST_CONTROL once per connection (its result is ignored)."""
-        if not self._has_control:
-            await self._request_control()
+        if not self._has_control and not await self._request_control():
+            await self._unlock_and_request_control()
 
     async def start(self) -> bool:
         """Start or resume the treadmill belt.
@@ -1817,7 +1878,11 @@ class FTMSController:
         self._supplement_expected = bytes((request[0], reply_flags))
         self._supplement_reply = reply
         try:
-            await client.write_gatt_char(SUPPLEMENT_WRITE_UUID, request, response=True)
+            await client.write_gatt_char(
+                SUPPLEMENT_WRITE_UUID,
+                request,
+                response=self._supplement_write_response,
+            )
             # asyncio.wait, unlike wait_for, tells a cancelled reply (link
             # lost) from a cancelled caller.
             await asyncio.wait({reply}, timeout=_SUPPLEMENT_TIMEOUT)

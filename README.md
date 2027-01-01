@@ -144,6 +144,7 @@ For advanced use, you can use the protocol controllers directly:
 - KingSmith KS-Z1D (BLE name: `KS-HD-Z1D`) — confirmed working
 - KingSmith KS-Z1E (BLE name: `KS-HD-Z1E`) — tested by community, see [#7](https://github.com/mcdax/walkingpad-controller/issues/7)
 - KingSmith R3 (BLE name: `KS-AP-RQ3`, model `KS-R3Q`) — tested: connect, start, set_speed, pause, stop. Rejects STOP while the belt moves, so `stop()` pauses first (see Known Behavior)
+- KingSmith Z3 (BLE name: `KS-AP-ZF3`, model `KS-Z3F`) — tested: connect, start, set_speed, pause. Grants control only after the supplement unlock, which the library sends when control is refused
 - KingSmith MC-21 (BLE names: `KS-MC21-*`, `KS-SMC21C-*`, `ZP-ZEALR1-*`) — confirmed working as of v0.4.1, requires the vendor pre-amble described below
 - Other KingSmith devices with BLE names starting with `KS-HD-` are expected to work via the same FTMS / supplement-service code path
 
