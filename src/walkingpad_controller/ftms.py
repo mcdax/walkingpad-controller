@@ -257,18 +257,23 @@ class FTMSController:
         # Bumped by pause() so a start() waiting for the belt gives up
         # instead of reporting success (and letting set_speed() re-accelerate).
         self._pause_seq = 0
+        # Bumped by start(), set_speed() and set_target_speed(), so a pause()
+        # still watching for the belt doesn't halt a start requested after it.
+        self._run_seq = 0
         # How long stop() waits for the belt to come to rest after PAUSE.
         self._standstill_timeout = 15.0
         # How many PAUSE -> standstill -> STOP cycles stop() tries on
-        # pause-before-stop devices before giving up.
+        # pause-before-stop devices before giving up; also how often pause()
+        # sends PAUSE.
         self._stop_attempts = 2
         # The R3 streams Treadmill Data at 1 Hz even when idle, but sometimes
         # ignores the CCCD writes right after connecting (no notifications at
         # all). How long connect waits for a first frame before resubscribing.
         self._telemetry_check_timeout = 2.5
-        # After STOP is rejected at 0 km/h, how long stop() watches for the
-        # belt to start (the countdown is ~4 s on the R3; on the KS-Z3F the
-        # belt moved up to 6 s after START was acknowledged; see stop()).
+        # How long stop() (after STOP is rejected at 0 km/h) and pause() (after
+        # PAUSE is rejected) watch for the belt to start. The countdown is ~4 s
+        # on the R3; on the KS-Z3F the belt moved up to 6 s after START was
+        # acknowledged.
         self._countdown_grace = 8.0
         # An unlocked device is silent at standstill: how long stop() waits
         # for a first frame after PAUSE before taking silence as standstill.
@@ -1494,6 +1499,7 @@ class FTMSController:
             START was rejected while the belt is at rest, the belt didn't
             move in time, or pause() was called meanwhile.
         """
+        self._note_run()
         halt_seq = self._pause_seq
         async with self._op_lock:
             return await self._start_locked(halt_seq)
@@ -1819,16 +1825,17 @@ class FTMSController:
         pause_seq: int | None = None,
         *,
         latch: bool = True,
+        run_seq: int | None = None,
     ) -> _Standstill:
         """Wait for a Treadmill Data frame newer than ``after_seq`` with speed > 0.
 
-        With ``latch`` (stop()'s countdown watch), any moving frame since
+        With ``latch`` (the countdown watch of stop() and pause()), any moving frame since
         ``after_seq`` counts, even if a 0 km/h frame followed before we woke.
         Without it (start()), the latest frame must still report motion.
 
         Returns STILL_MOVING if the belt moved, CONFIRMED if it stayed at
-        rest until the timeout (or, with ``pause_seq``, until pause() was
-        called), or DISCONNECTED.
+        rest until the timeout (or, with ``pause_seq`` / ``run_seq``, until a
+        newer halt / start or speed change was requested), or DISCONNECTED.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
@@ -1836,6 +1843,8 @@ class FTMSController:
             if not self.connected:
                 return _Standstill.DISCONNECTED
             if pause_seq is not None and self._pause_seq != pause_seq:
+                return _Standstill.CONFIRMED
+            if run_seq is not None and self._run_seq != run_seq:
                 return _Standstill.CONFIRMED
             if latch and self._last_moving_seq > after_seq:
                 return _Standstill.STILL_MOVING
@@ -1875,19 +1884,74 @@ class FTMSController:
         self._pause_seq += 1
         self._treadmill_data_event.set()  # let a waiting start() see it
 
+    def _note_run(self) -> None:
+        """Bump the run generation, so a pause() still watching gives up."""
+        self._run_seq += 1
+        self._treadmill_data_event.set()
+
     async def pause(self) -> bool:
         """Pause the treadmill.
 
         Not serialised behind other operations (only behind other Control
         Point writes), so it can halt the belt while e.g. start() is still
         waiting for the belt to move.
+
+        KingSmith pads reject PAUSE during the 3-2-1 countdown after a START
+        (from us, the remote or the app), and the belt then starts anyway.
+        So after a rejection this watches for motion and pauses the belt as
+        soon as it moves. A pad at rest rejects PAUSE too and can't be told
+        from one counting down (after a resume by remote it still looks
+        paused), so the answer then takes `_countdown_grace` seconds.
+
+        Returns:
+            True if PAUSE was acknowledged, or the pad rejected it, stayed
+            at rest and is known to be paused. False otherwise, also when a
+            newer start(), speed change, pause() or stop() took over.
         """
         self._note_halt()
+        halt_seq = self._pause_seq
+        run_seq = self._run_seq
         await self._ensure_control_requested()
-        return await self._write_control_point(
-            FTMSOpcode.STOP_OR_PAUSE,
-            bytes([FTMSStopPauseParam.PAUSE]),
-        )
+        for attempt in range(1, self._stop_attempts + 1):
+            seq = self._treadmill_data_seq
+            # Only the repeat can be out of date; the first PAUSE always goes out.
+            result = await self._write_control_point_result(
+                FTMSOpcode.STOP_OR_PAUSE,
+                bytes([FTMSStopPauseParam.PAUSE]),
+                halt_seq=halt_seq if attempt > 1 else None,
+            )
+            if result is _CPResult.ACK:
+                return True
+            if result is _CPResult.TIMEOUT:
+                # Pre-amble firmware often applies commands without any ack.
+                return self._capabilities.has_vendor_preamble
+            if result is _CPResult.NOT_SENT:
+                return False
+            if attempt == self._stop_attempts:
+                break
+            outcome = await self._wait_for_motion(
+                seq, self._countdown_grace, halt_seq, run_seq=run_seq
+            )
+            if outcome is _Standstill.DISCONNECTED:
+                _LOGGER.warning(
+                    "FTMS: connection lost after PAUSE was rejected; belt "
+                    "state unknown"
+                )
+                return False
+            if self._pause_seq != halt_seq or self._run_seq != run_seq:
+                _LOGGER.info("FTMS: PAUSE superseded by a newer command")
+                return False
+            if outcome is not _Standstill.STILL_MOVING:
+                _LOGGER.info("FTMS: PAUSE rejected and the belt stayed at rest")
+                return self._paused
+            _LOGGER.warning(
+                "FTMS: belt moving after PAUSE was rejected (start countdown); "
+                "pausing it again (attempt %d/%d)",
+                attempt + 1,
+                self._stop_attempts,
+            )
+        _LOGGER.warning("FTMS: PAUSE rejected again; the belt may be running")
+        return False
 
     def _on_supplement(self, sender: int, data: bytearray) -> None:
         """Hand a supplement notification to the request waiting for it."""
@@ -2039,6 +2103,7 @@ class FTMSController:
         Returns:
             True if the command was acknowledged with success.
         """
+        self._note_run()
         async with self._op_lock:
             return await self._set_target_speed_locked(speed_kmh)
 
@@ -2054,6 +2119,7 @@ class FTMSController:
         if speed_kmh <= 0:
             # 0 km/h means "halt", never "start at minimum speed".
             return await self.pause()
+        self._note_run()
         halt_seq = self._pause_seq
         async with self._op_lock:
             if self._pause_seq != halt_seq:
