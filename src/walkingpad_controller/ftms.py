@@ -81,6 +81,8 @@ _RELAXED_CONN_PARAMS = (24, 40, 0, 400)
 # pre-amble path this replaces (not caps) the caller's timeout.
 _CP_ACK_TIMEOUT = 5.0
 _CP_ACK_TIMEOUT_PREAMBLE = 3.0
+# Second REQUEST_CONTROL before unlocking; a pad that answers does so at once.
+_CONTROL_RETRY_TIMEOUT = 2.0
 
 # How long to wait for a reply on the supplement channel.
 _SUPPLEMENT_TIMEOUT = 3.0
@@ -265,8 +267,12 @@ class FTMSController:
         # all). How long connect waits for a first frame before resubscribing.
         self._telemetry_check_timeout = 2.5
         # After STOP is rejected at 0 km/h, how long stop() watches for the
-        # belt to start (R3 start countdown is ~4 s; see stop()).
-        self._countdown_grace = 6.0
+        # belt to start (the countdown is ~4 s on the R3; on the KS-Z3F the
+        # belt moved up to 6 s after START was acknowledged; see stop()).
+        self._countdown_grace = 8.0
+        # An unlocked device is silent at standstill: how long stop() waits
+        # for a first frame after PAUSE before taking silence as standstill.
+        self._silence_grace = 2.5
         # After START_OR_RESUME is rejected, how long start() waits for a
         # fresh Treadmill Data frame to tell whether the belt is running.
         self._start_rejected_grace = 2.0
@@ -1379,12 +1385,12 @@ class FTMSController:
         _LOGGER.warning("FTMS: Unexpected control point response: %s", resp.hex())
         return _CPResult.REJECTED
 
-    async def _request_control(self) -> bool:
+    async def _request_control(self, timeout: float | None = None) -> bool:
         """Request control of the fitness machine (takes `_cp_lock`)."""
         async with self._cp_lock:
-            return await self._request_control_locked()
+            return await self._request_control_locked(timeout)
 
-    async def _request_control_locked(self) -> bool:
+    async def _request_control_locked(self, timeout: float | None = None) -> bool:
         """Request control of the fitness machine; caller holds `_cp_lock`.
 
         Some KingSmith firmware (e.g. MC-21) rejects REQUEST_CONTROL with
@@ -1396,7 +1402,9 @@ class FTMSController:
         """
         try:
             response = await self._write_and_wait(
-                FTMSOpcode.REQUEST_CONTROL, b"", _CP_ACK_TIMEOUT
+                FTMSOpcode.REQUEST_CONTROL,
+                b"",
+                _CP_ACK_TIMEOUT if timeout is None else timeout,
             )
         finally:
             self._status_ack_expected_opcode = None
@@ -1453,6 +1461,9 @@ class FTMSController:
             or not self._ble_name.startswith("KS-")
         ):
             return False
+        # One lost answer must not unlock a pad that doesn't need it (the R3).
+        if await self._request_control(_CONTROL_RETRY_TIMEOUT):
+            return True
         async with self._supplement_lock:
             # The pad may have locked itself again, so always send the frame.
             self._supplement_unlocked = False
@@ -1745,17 +1756,40 @@ class FTMSController:
         PAUSE is sent regardless of the cached speed. A rejected or
         unacknowledged PAUSE is not fatal on its own (the belt may already
         be paused, or the indication was dropped): the decision rests on
-        Treadmill Data received after the PAUSE.
+        Treadmill Data received after the PAUSE. Only an unlocked device,
+        which is silent at standstill, is judged without it.
         """
         seq = self._treadmill_data_seq
-        if not await self._write_control_point(
+        result = await self._write_control_point_result(
             FTMSOpcode.STOP_OR_PAUSE,
             bytes([FTMSStopPauseParam.PAUSE]),
-        ):
+        )
+        if result is not _CPResult.ACK:
             _LOGGER.info(
-                "FTMS: PAUSE not acknowledged; checking telemetry before STOP"
+                "FTMS: PAUSE not acknowledged (%s); checking telemetry before STOP",
+                result.value,
             )
-        outcome = await self._wait_for_standstill(seq, self._standstill_timeout)
+        if self._supplement_unlocked:
+            # An unlocked pad sends no Treadmill Data at standstill, so a
+            # fresh 0 km/h frame may never come.
+            if result is _CPResult.REJECTED:
+                # Nothing to pause, or the 3-2-1 countdown. STOP is rejected
+                # in the countdown too, and stop() then watches for motion.
+                return True
+            outcome = await self._wait_for_standstill(seq, self._silence_grace)
+            if outcome is _Standstill.NO_TELEMETRY:
+                _LOGGER.info(
+                    "FTMS: no Treadmill Data within %.1fs of PAUSE from an "
+                    "unlocked device; taking that as standstill",
+                    self._silence_grace,
+                )
+                return True
+            if outcome is _Standstill.STILL_MOVING:
+                outcome = await self._wait_for_standstill(
+                    seq, self._standstill_timeout - self._silence_grace
+                )
+        else:
+            outcome = await self._wait_for_standstill(seq, self._standstill_timeout)
         if outcome is _Standstill.CONFIRMED:
             return True
         if outcome is _Standstill.DISCONNECTED:

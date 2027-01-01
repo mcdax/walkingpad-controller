@@ -21,8 +21,9 @@ class LockedPad:
 
     is_connected = True
 
-    def __init__(self, locked=True, name=b"KS-AP-ZF3", answers_unlock=True):
+    def __init__(self, locked=True, name=b"KS-AP-ZF3", answers_unlock=True, lost=0):
         self.locked, self.name, self.answers_unlock = locked, name, answers_unlock
+        self.lost = lost  # Control Point answers that never arrive
         self.handlers: dict = {}
         self.log: list[tuple[str, bytes, bool]] = []
         write = SimpleNamespace(
@@ -67,6 +68,8 @@ class LockedPad:
             if self.answers_unlock and data[4:8] == key.to_bytes(4, "little"):
                 self.locked = False
                 self.handlers[ftms.SUPPLEMENT_NOTIFY_UUID](0, bytearray.fromhex("718000f1"))
+        elif uuid == FTMS_CONTROL_POINT_UUID and self.lost:
+            self.lost -= 1
         elif uuid == FTMS_CONTROL_POINT_UUID and not self.locked:
             self.handlers[uuid](0, bytearray([0x80, data[0], 0x01]))
 
@@ -77,6 +80,7 @@ def connect(monkeypatch, pad, name="WalkingPad Z3") -> FTMSController:
 
     monkeypatch.setattr(ftms, "establish_connection", establish_connection)
     monkeypatch.setattr(ftms, "_CP_ACK_TIMEOUT", 0.05)
+    monkeypatch.setattr(ftms, "_CONTROL_RETRY_TIMEOUT", 0.05)
     monkeypatch.setattr(ftms, "_SUPPLEMENT_TIMEOUT", 0.05)
     c = FTMSController()
     c._telemetry_check_timeout = 0.01
@@ -93,7 +97,8 @@ def test_locked_pad_is_unlocked_and_control_requested_again(monkeypatch) -> None
     pad = LockedPad()
     c = connect(monkeypatch, pad)
     assert not pad.locked
-    assert frames(pad, FTMS_CONTROL_POINT_UUID) == [b"\x00", b"\x00"]
+    # First try, one repeat, then again after the unlock.
+    assert frames(pad, FTMS_CONTROL_POINT_UUID) == [b"\x00"] * 3
     assert c._has_control
     # The display name doesn't hide the model: key and stop rule use 0x2A00.
     assert c._ble_name == "KS-AP-ZF3"
@@ -107,6 +112,14 @@ def test_pad_that_grants_control_is_never_unlocked(monkeypatch) -> None:
     connect(monkeypatch, pad)
     assert frames(pad, FTMS_CONTROL_POINT_UUID) == [b"\x00"]
     assert frames(pad, SUPPLEMENT_WRITE_UUID) == []
+
+
+def test_one_lost_answer_does_not_unlock(monkeypatch) -> None:
+    pad = LockedPad(locked=False, name=b"KS-AP-RQ3", lost=1)
+    c = connect(monkeypatch, pad)
+    assert frames(pad, FTMS_CONTROL_POINT_UUID) == [b"\x00"] * 2
+    assert frames(pad, SUPPLEMENT_WRITE_UUID) == []
+    assert not c._supplement_unlocked
 
 
 @pytest.mark.parametrize("kwargs", [{"name": b"Treadmill"}, {"answers_unlock": False}])

@@ -368,11 +368,11 @@ R3 property values seen (`72 80` reply):
 
 ✅ **Derivation** (`unlockCmd` in KS Fit 5.9.10; matches both R3 tokens and works on a KS-HD-Z1D): `[r] [u32le(key + r)]`, with a random byte `r` (0–254) and `key` = the last four characters of the BLE name read as a little-endian integer (`-RQ3`, `-Z1D`). Tokens are therefore per model name, aren't bound to a connection and don't expire.
 
-**Control needs the handshake on the KS-Z3F** (`KS-AP-ZF3`, firmware V0.0.4, model number `KS-Z3F`) ✅: before it, `REQUEST_CONTROL` and `START_OR_RESUME` get no indication at all and `STOP_OR_PAUSE` returns `80 08 05` (CONTROL_NOT_PERMITTED). After `71 00 05 21 4e 5a 46 33 b8` → `71 80 00 f1` the pad grants `REQUEST_CONTROL`, and start, speed and pause work. The library therefore unlocks a pad when `REQUEST_CONTROL` fails. The Supplement write characteristic of this pad only offers Write Without Response.
+**Control needs the handshake on the KS-Z3F** (`KS-AP-ZF3`, firmware V0.0.4, model number `KS-Z3F`) ✅: before it, `REQUEST_CONTROL` and `START_OR_RESUME` get no indication at all and `STOP_OR_PAUSE` returns `80 08 05` (CONTROL_NOT_PERMITTED). After `71 00 05 21 4e 5a 46 33 b8` → `71 80 00 f1` the pad grants `REQUEST_CONTROL`, and start, speed and pause work. The library therefore unlocks a pad when `REQUEST_CONTROL` fails twice. The Supplement write characteristic of this pad only offers Write Without Response.
 
 #### 5.1.2 Side effect: Treadmill Data cadence ✅ (R3)
 
-**Before** the handshake, Treadmill Data arrives at 1 Hz even when idle. **After** the handshake, it arrives only while the belt moves, plus a final 0 km/h frame. Idle gaps of 5–8 s were seen in both KS Fit and our own sessions. Don't use idle Treadmill Data as a link heartbeat after handshaking.
+**Before** the handshake, Treadmill Data arrives at 1 Hz even when idle. **After** the handshake, it arrives only while the belt moves, plus a final 0 km/h frame. Idle gaps of 5–8 s were seen in both KS Fit and our own sessions. Don't use idle Treadmill Data as a link heartbeat after handshaking. For the same reason `stop()` takes silence after PAUSE as standstill on an unlocked pad.
 
 #### 5.1.3 Buzzer ✅ (KS-HD-Z1D, FW V0.0.6)
 
