@@ -1,0 +1,216 @@
+"""FTMSController.pause() during the 3-2-1 start countdown.
+
+Verified on a KS-AP-ZF3 started with its remote: PAUSE is rejected (80 08 05 02)
+during the countdown, and the belt then starts and keeps running.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from types import SimpleNamespace
+
+import pytest
+
+from walkingpad_controller import FTMSController, WalkingPadController
+from walkingpad_controller.const import BeltState, FTMSOpcode
+from walkingpad_controller.ftms import _CPResult
+
+from test_ftms_stop import FRAME_GAP, PAUSE, STOP, Pad, treadmill_frame
+
+START = (FTMSOpcode.START_OR_RESUME, b"")
+
+
+def run(pad: Pad, main):
+    async def wrapper():
+        try:
+            return await main()
+        finally:
+            for t in pad._tasks:
+                t.cancel()
+
+    return asyncio.run(wrapper())
+
+
+def countdown_pad(*, pause_before_stop: bool = True, unlocked: bool = False) -> Pad:
+    """First PAUSE rejected; the belt moves a moment later; second one works."""
+    pad = Pad(pause_before_stop=pause_before_stop, speed=0.0)
+    pad.c._supplement_unlocked = unlocked
+    pad.results[PAUSE] = [False, True]
+    idle = [] if unlocked else [0.0]
+    pad.pause_frames = [[*idle, 1.0, 1.0], [0.5, 0.0]]
+    return pad
+
+
+@pytest.mark.parametrize("unlocked", [False, True])
+@pytest.mark.parametrize("pause_before_stop", [False, True])
+def test_pause_in_countdown_halts_the_belt_once_it_moves(pause_before_stop, unlocked) -> None:
+    pad = countdown_pad(pause_before_stop=pause_before_stop, unlocked=unlocked)
+    assert run(pad, pad.c.pause) is True
+    assert pad.sent == [PAUSE, PAUSE]
+    assert pad.speed_at_send[1] == 1.0
+
+
+def test_pause_halts_our_own_start_in_the_countdown() -> None:
+    pad = countdown_pad()
+
+    async def main():
+        start = asyncio.create_task(pad.c.start())
+        await asyncio.sleep(0.03)
+        paused = await pad.c.pause()
+        return await start, paused
+
+    assert run(pad, main) == (False, True)
+    assert pad.sent == [START, PAUSE, PAUSE]
+
+
+def test_countdown_of_a_resume_is_not_taken_for_paused() -> None:
+    # STARTED arrives only at the end of the countdown, so the pad still looks
+    # paused when PAUSE is rejected.
+    pad = countdown_pad()
+    pad.c._paused = True
+    pad.c._status.belt_state = BeltState.PAUSED
+    assert run(pad, pad.c.pause) is True
+    assert pad.sent == [PAUSE, PAUSE]
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_rejected_at_rest_reports_whether_the_pad_is_paused(paused) -> None:
+    pad = Pad(pause_before_stop=True, speed=0.0)
+    pad.c._paused = paused
+    pad.on_pause = []
+    pad.results[PAUSE] = [False]
+    assert run(pad, pad.c.pause) is paused
+    assert pad.sent == [PAUSE]
+
+
+def test_acknowledged_pause_returns_at_once() -> None:
+    pad = Pad(pause_before_stop=True)
+    pad.c._countdown_grace = 5.0
+    assert run(pad, lambda: asyncio.wait_for(pad.c.pause(), 0.5)) is True
+    assert pad.sent == [PAUSE]
+
+
+@pytest.mark.parametrize("preamble", [False, True])
+def test_unanswered_pause_is_not_repeated(preamble) -> None:
+    # No answer: as before, success only on the pre-amble path.
+    pad = Pad(pause_before_stop=False)
+    pad.c._capabilities.has_vendor_preamble = preamble
+    pad.results[PAUSE] = [_CPResult.TIMEOUT]  # type: ignore[list-item]
+    assert run(pad, pad.c.pause) is preamble
+    assert pad.sent == [PAUSE]
+
+
+def test_second_rejection_gives_up(caplog) -> None:
+    pad = countdown_pad()
+    pad.results[PAUSE] = [False, False]
+    with caplog.at_level(logging.WARNING):
+        assert run(pad, pad.c.pause) is False
+    assert pad.sent == [PAUSE, PAUSE]
+    assert "may be running" in caplog.text
+
+
+def test_disconnect_while_watching(caplog) -> None:
+    pad = Pad(pause_before_stop=True, speed=0.0)
+    pad.on_pause = []
+    pad.results[PAUSE] = [False]
+
+    async def main():
+        task = asyncio.create_task(pad.c.pause())
+        await asyncio.sleep(0.03)
+        pad.drop_link()
+        return await asyncio.wait_for(task, 0.1)
+
+    with caplog.at_level(logging.WARNING):
+        assert run(pad, main) is False
+    assert pad.sent == [PAUSE]
+    assert "connection lost after PAUSE" in caplog.text
+
+
+@pytest.mark.parametrize("command", ["start", "set_speed", "set_target_speed"])
+def test_newer_start_or_speed_is_not_paused(command) -> None:
+    pad = Pad(pause_before_stop=True, speed=0.0)
+    pad.on_pause = []
+    pad.results[PAUSE] = [False]
+
+    async def main():
+        pause = asyncio.create_task(pad.c.pause())
+        await asyncio.sleep(0.03)
+        args = () if command == "start" else (2.0,)
+        newer = asyncio.create_task(getattr(pad.c, command)(*args))
+        assert await asyncio.wait_for(pause, 0.1) is False
+        pad.c._on_treadmill_data(0, treadmill_frame(1.0))
+        return await asyncio.wait_for(newer, 0.5)
+
+    assert run(pad, main) is True
+    assert pad.sent.count(PAUSE) == 1
+
+
+def test_newer_stop_takes_over() -> None:
+    pad = Pad(pause_before_stop=True, speed=0.0)
+    pad.results[PAUSE] = [False, False, True]
+    pad.results[STOP] = [False, True]
+    pad.pause_frames = [[], [0.0], [0.5, 0.0]]
+    pad.stop_frames = [[1.0, 1.0]]
+
+    async def main():
+        pause = asyncio.create_task(pad.c.pause())
+        await asyncio.sleep(0.03)
+        stop = asyncio.create_task(pad.c.stop())
+        return await pause, await stop
+
+    assert run(pad, main) == (False, True)
+    assert pad.sent == [PAUSE, PAUSE, STOP, PAUSE, STOP]
+
+
+def test_pause_during_a_running_stop_still_ends_at_rest() -> None:
+    # stop() has the lock and watches the countdown; both pause the moving belt.
+    pad = Pad(pause_before_stop=True, speed=0.0)
+    pad.results[PAUSE] = [False, False, True, False]
+    pad.results[STOP] = [False, True]
+    pad.pause_frames = [[0.0], [], [0.5, 0.0], []]
+    pad.stop_frames = [[0.0, 0.0, 1.0]]
+
+    async def main():
+        stop = asyncio.create_task(pad.c.stop())
+        await asyncio.sleep(FRAME_GAP * 2)
+        pause = asyncio.create_task(pad.c.pause())
+        return await stop, await pause
+
+    stopped, _ = run(pad, main)
+    assert stopped is True
+    assert pad.c.status.speed == 0.0
+    assert pad.sent[-1] == STOP
+
+
+def test_speed_zero_pauses_in_the_countdown_too() -> None:
+    pad = countdown_pad()
+    wp = WalkingPadController.__new__(WalkingPadController)
+    wp._ftms = pad.c
+    wp._wilink = wp._sperax = None
+    assert run(pad, lambda: wp.set_speed(0)) is True
+    assert pad.sent == [PAUSE, PAUSE]
+
+
+def test_real_answer_in_the_countdown() -> None:
+    """Same over the Control Point, with the Z3's answer 80 08 05 02."""
+    c = FTMSController()
+    c._connected = c._has_control = True
+    c._countdown_grace = 0.3
+    writes: list[bytes] = []
+
+    async def write_gatt_char(uuid, data, response=True):
+        writes.append(bytes(data))
+        code = 0x05 if len(writes) == 1 else 0x01
+        loop = asyncio.get_running_loop()
+        loop.call_soon(
+            c._on_control_point_response, 0, bytearray([0x80, 0x08, code, 0x02])
+        )
+        if len(writes) == 1:
+            loop.call_later(0.05, c._on_treadmill_data, 0, treadmill_frame(1.0))
+
+    c._client = SimpleNamespace(  # type: ignore[assignment]
+        is_connected=True, write_gatt_char=write_gatt_char
+    )
+    assert asyncio.run(c.pause()) is True
+    assert writes == [b"\x08\x02", b"\x08\x02"]
