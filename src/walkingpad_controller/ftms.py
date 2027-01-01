@@ -230,10 +230,10 @@ class FTMSController:
         # frame reports 0 km/h or the belt is started again. The PAUSE event
         # that sets `_paused` may come after the ack, or never.
         self._pausing: bool = False
+        # If the belt still moves after this time, it isn't running down.
+        self._pausing_until = 0.0
         # `_pausing` is only assumed: the PAUSE was cancelled before its ack.
-        # If the belt still moves after this time, the PAUSE was lost.
         self._pausing_assumed = False
-        self._pausing_assumed_until = 0.0
 
         # Serialises multi-step operations (start / stop / set speed /
         # inclination / reset) so e.g. a SET_TARGET_SPEED can't land between
@@ -890,8 +890,8 @@ class FTMSController:
         if speed_raw == 0:
             self._stopping = False
             self._pausing = False
-        elif self._pausing_assumed and time.monotonic() > self._pausing_assumed_until:
-            self._pausing = self._pausing_assumed = False
+        elif time.monotonic() > self._pausing_until:
+            self._pausing = False
         if speed_raw > 0:
             self._status.belt_state = BeltState.ACTIVE
         elif self._paused:
@@ -1235,7 +1235,6 @@ class FTMSController:
                 if (
                     self._cp_pending_opcode == FTMSOpcode.STOP_OR_PAUSE
                     and params == bytes([FTMSStopPauseParam.PAUSE])
-                    and self._status.speed > 0
                     and not self._pausing
                     and not (
                         self._cp_response_event.is_set()
@@ -1244,10 +1243,7 @@ class FTMSController:
                 ):
                     # The PAUSE is out, so expect the belt to run down. A late
                     # rejection corrects this.
-                    self._pausing = self._pausing_assumed = True
-                    self._pausing_assumed_until = (
-                        time.monotonic() + self._standstill_timeout
-                    )
+                    self._expect_run_down(assumed=True)
                 raise
             finally:
                 # Always clear the expectation, also on error or cancellation.
@@ -1979,9 +1975,14 @@ class FTMSController:
         """
         self._halted_seq += 1
         if paused:
-            self._pausing = self._status.speed > 0
-            self._pausing_assumed = False
+            self._expect_run_down(assumed=False)
         self._treadmill_data_event.set()
+
+    def _expect_run_down(self, *, assumed: bool) -> None:
+        """After a PAUSE. The cached speed may be older, so it doesn't matter."""
+        self._pausing = True
+        self._pausing_assumed = assumed
+        self._pausing_until = time.monotonic() + self._standstill_timeout
 
     async def _wait_for_pending_write(self) -> None:
         """Let a PAUSE that is being written (or awaiting its ack) finish.

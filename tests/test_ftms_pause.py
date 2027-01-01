@@ -466,3 +466,30 @@ def test_start_during_the_preamble_of_the_repeat_drops_it() -> None:
 
     assert asyncio.run(main()) == [False, True]
     assert [w[0] for w in writes] == [0x08, 0x07]
+
+
+@pytest.mark.parametrize(
+    ("wait", "sent"),
+    [
+        (0.0, [0x08, 0x07, 0x02]),
+        # Still moving long after the PAUSE: started again with the remote.
+        (0.06, [0x08, 0x02]),
+    ],
+)
+def test_speed_after_a_pause_sent_before_the_first_moving_frame(wait, sent) -> None:
+    # Started with the remote: the belt moves, but the last frame said 0 km/h.
+    c = FTMSController()
+    writes = _answering_link(c, lambda data: [(0.005, _cp(data[0], 0x01))])
+    c._standstill_timeout = 0.05
+
+    async def main():
+        assert await c.pause() is True
+        await asyncio.sleep(wait)
+        c._on_treadmill_data(0, treadmill_frame(0.8))  # no PAUSED event
+        speed = asyncio.create_task(c.set_speed(3.0))
+        await asyncio.sleep(0.02)
+        c._on_treadmill_data(0, treadmill_frame(1.0))
+        return await asyncio.wait_for(speed, 0.5)
+
+    assert asyncio.run(main()) is True
+    assert [w[0] for w in writes] == sent
