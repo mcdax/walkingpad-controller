@@ -495,6 +495,35 @@ def test_speed_after_a_pause_sent_before_the_first_moving_frame(wait, sent) -> N
     assert [w[0] for w in writes] == sent
 
 
+def test_motion_before_the_repeat_is_answered_does_not_confirm_a_start() -> None:
+    c = FTMSController()
+    answers = [(0.005, 0x04), (0.04, 0x01), (0.005, 0x01)]
+
+    def answer(data):
+        delay, code = answers.pop(0)
+        return [(delay, _cp(data[0], code))]
+
+    writes = _answering_link(c, answer)
+
+    async def main():
+        pause = asyncio.create_task(c.pause())
+        await asyncio.sleep(0.02)
+        c._on_treadmill_data(0, treadmill_frame(1.0))
+        await asyncio.sleep(0.01)
+        assert [w[0] for w in writes] == [0x08, 0x08]  # repeat not answered yet
+        start = asyncio.create_task(c.start())
+        await asyncio.sleep(0.005)
+        c._on_treadmill_data(0, treadmill_frame(0.8))  # running down
+        await asyncio.sleep(0.06)
+        assert [w[0] for w in writes] == [0x08, 0x08, 0x07]
+        assert not start.done()
+        c._on_treadmill_data(0, treadmill_frame(1.0))
+        assert await asyncio.wait_for(start, 0.5) is True
+        await asyncio.wait_for(pause, 0.5)
+
+    asyncio.run(main())
+
+
 def test_wait_for_pending_pause_waits_for_the_answer_only() -> None:
     c = FTMSController()
     controller = WalkingPadController.__new__(WalkingPadController)
