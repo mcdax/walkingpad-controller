@@ -151,7 +151,7 @@ def test_set_speed_zero_does_not_claim_a_halt_after_a_disconnect() -> None:
     pad.on_pause = []
     wp = _controller_with(pad)
 
-    async def pause_and_drop() -> bool:
+    async def pause_and_drop(on_watch=None) -> bool:
         pad.drop_link()
         return False
 

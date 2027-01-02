@@ -687,7 +687,7 @@ class WalkingPadController:
         _LOGGER.warning("No protocol backend available")
         return False
 
-    async def pause(self) -> bool:
+    async def pause(self, on_watch: Callable[[], None] | None = None) -> bool:
         """Pause the treadmill — session stays live, can be resumed.
 
         On FTMS this sends `STOP_OR_PAUSE` with the PAUSE parameter (0x02).
@@ -699,11 +699,18 @@ class WalkingPadController:
         On the legacy WiLink protocol there is no separate pause opcode;
         we fall back to stop() and log a warning.
 
+        Args:
+            on_watch: FTMS only. Called once if the device rejected the PAUSE
+                and this now only watches for the belt to move (up to 8 s, see
+                `FTMSController.pause`). From then on other commands may be
+                sent.
+
         Returns:
-            True if the command was sent successfully.
+            True if the belt is paused or halting. See `FTMSController.pause`
+            for the details on FTMS devices.
         """
         if self._ftms:
-            return await self._ftms.pause()
+            return await self._ftms.pause(on_watch)
         elif self._wilink:
             _LOGGER.warning(
                 "WiLink protocol has no separate pause; falling back to stop"
@@ -715,6 +722,16 @@ class WalkingPadController:
 
         _LOGGER.warning("No protocol backend available")
         return False
+
+    async def wait_for_pending_pause(self) -> None:
+        """Wait until a PAUSE that is just being sent has been answered.
+
+        For callers that use ``on_watch`` and drop a start or speed change if
+        a newer halt was requested: wait here, then decide. FTMS only; returns
+        at once otherwise.
+        """
+        if self._ftms:
+            await self._ftms.wait_for_pending_pause()
 
     async def set_speed(self, speed_kmh: float) -> bool:
         """Set the treadmill speed.
