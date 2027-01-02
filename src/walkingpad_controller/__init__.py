@@ -38,7 +38,7 @@ from .models import DeviceCapabilities, SpeedRange, TreadmillStatus
 from .sperax import SperaxController
 from .wilink import WiLinkController
 
-__version__ = "1.2.3"
+__version__ = "1.2.4"
 
 __all__ = [
     # Main controller
